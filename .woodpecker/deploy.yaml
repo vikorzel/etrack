@@ -6,7 +6,8 @@
 # Every run checks GitHub Releases; a new vX.Y.Z release is deployed
 # 10 minutes after it was published (the release is created by
 # .github/workflows/release.yml when a v* tag is pushed).
-# "Run pipeline" (manual) deploys the latest release right away.
+# "Run pipeline" (manual) deploys the latest release right away, and if it is
+# already installed, restarts the bot (e.g. after changing its PocketBase config).
 
 when:
   - event: cron
@@ -19,5 +20,5 @@ steps:
   - name: deploy
     image: bash # local backend: the shell that runs the commands
     commands:
-      - if [ "$CI_PIPELINE_EVENT" = "manual" ]; then export ETRACK_DEPLOY_DELAY=0; fi
+      - if [ "$CI_PIPELINE_EVENT" = "manual" ]; then export ETRACK_DEPLOY_DELAY=0 ETRACK_FORCE=1; fi
       - /usr/local/bin/etrack-deploy
