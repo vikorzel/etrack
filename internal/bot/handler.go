@@ -20,6 +20,7 @@ type Sender interface {
 	EditMessageText(ctx context.Context, params *tgbot.EditMessageTextParams) (*models.Message, error)
 	AnswerCallbackQuery(ctx context.Context, params *tgbot.AnswerCallbackQueryParams) (bool, error)
 	SendDocument(ctx context.Context, params *tgbot.SendDocumentParams) (*models.Message, error)
+	DeleteMessage(ctx context.Context, params *tgbot.DeleteMessageParams) (bool, error)
 }
 
 // MealStore defines the persistence operations required by Handler.
@@ -30,36 +31,71 @@ type MealStore interface {
 	SaveWeight(ctx context.Context, weight storage.Weight) (int64, error)
 }
 
+// HandlerOption configures optional Handler behavior.
+type HandlerOption func(*Handler)
+
+// WithAdmin configures passphrase-based temporary admin access on Handler.
+func WithAdmin(passphrase string, ttl time.Duration) HandlerOption {
+	return func(h *Handler) {
+		h.adminPassphrase = strings.TrimSpace(passphrase)
+		if ttl > 0 {
+			h.adminSessionTTL = ttl
+		}
+	}
+}
+
+// WithVersion sets the build version reported by the admin /version command.
+func WithVersion(version string) HandlerOption {
+	return func(h *Handler) {
+		if v := strings.TrimSpace(version); v != "" {
+			h.version = v
+		}
+	}
+}
+
 // Handler processes Telegram updates for logging meals, periodic weigh-ins, and exporting CSV reports.
 type Handler struct {
 	store           MealStore
 	loc             *time.Location
 	weighInInterval int
+	version         string
+	adminPassphrase string
+	adminSessionTTL time.Duration
 	now             func() time.Time
 
 	mu             sync.Mutex
 	awaitingRange  map[int64]bool
 	awaitingWeight map[int64]bool
 	savedMsgKeys   map[string]time.Time
+	adminSessions  map[int64]time.Time
 }
 
 // NewHandler creates a Handler backed by store, displaying times in loc, and prompting for weigh-in every weighInInterval meals.
-func NewHandler(store MealStore, loc *time.Location, weighInInterval int) *Handler {
+func NewHandler(store MealStore, loc *time.Location, weighInInterval int, opts ...HandlerOption) *Handler {
 	if loc == nil {
 		loc = time.Local
 	}
 	if weighInInterval <= 0 {
 		weighInInterval = config.DefaultWeighInInterval
 	}
-	return &Handler{
+	h := &Handler{
 		store:           store,
 		loc:             loc,
 		weighInInterval: weighInInterval,
+		version:         "dev",
+		adminSessionTTL: config.DefaultAdminSessionTTL,
 		now:             time.Now,
 		awaitingRange:   make(map[int64]bool),
 		awaitingWeight:  make(map[int64]bool),
 		savedMsgKeys:    make(map[string]time.Time),
+		adminSessions:   make(map[int64]time.Time),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	return h
 }
 
 // DefaultHandler returns a go-telegram/bot HandlerFunc adapter.
@@ -89,7 +125,17 @@ func (h *Handler) handleMessage(ctx context.Context, s Sender, msg *models.Messa
 	locale := resolveLocale(msg.From.LanguageCode)
 	msgs := messagesFor(locale)
 	text := strings.TrimSpace(msg.Text)
+
+	if h.matchesAdminPassphrase(text) {
+		h.handleAdminPassphrase(ctx, s, msg, locale, msgs)
+		return
+	}
+
 	cmd := parseCommand(text)
+
+	if h.handleAdminCommand(ctx, s, chatID, userID, locale, msgs, cmd) {
+		return
+	}
 
 	switch {
 	case cmd == "/start" || cmd == "/help":

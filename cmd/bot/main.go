@@ -40,7 +40,13 @@ func main() {
 		}
 	}()
 
-	handler := mealbot.NewHandler(store, cfg.Location, cfg.WeighInInterval)
+	handler := mealbot.NewHandler(
+		store,
+		cfg.Location,
+		cfg.WeighInInterval,
+		mealbot.WithAdmin(cfg.AdminPassphrase, cfg.AdminSessionTTL),
+		mealbot.WithVersion(version),
+	)
 
 	b, err := tgbot.New(cfg.Token, tgbot.WithDefaultHandler(handler.DefaultHandler()))
 	if err != nil {

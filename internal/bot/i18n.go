@@ -87,6 +87,10 @@ type localeMessages struct {
 	errInvalidStartDate   func(token string) string
 	errInvalidEndDate     func(token string) string
 	errEndBeforeStart     string
+
+	adminAccessGranted func(ttl string) string
+	adminHelpText      string
+	adminVersion       func(version string) string
 }
 
 var enMessages = localeMessages{
@@ -188,6 +192,16 @@ var enMessages = localeMessages{
 		return fmt.Sprintf("invalid end date %q", token)
 	},
 	errEndBeforeStart: "end date is before start date",
+
+	adminAccessGranted: func(ttl string) string {
+		return fmt.Sprintf("🔐 Admin access granted for %s.\nSend /help to see available admin commands.", ttl)
+	},
+	adminHelpText: "🛠 Admin commands:\n" +
+		"• /help — show available admin commands\n" +
+		"• /version — show bot version",
+	adminVersion: func(version string) string {
+		return fmt.Sprintf("Bot version: %s", version)
+	},
 }
 
 var ruMessages = localeMessages{
@@ -289,6 +303,16 @@ var ruMessages = localeMessages{
 		return fmt.Sprintf("некорректная дата окончания %q", token)
 	},
 	errEndBeforeStart: "конечная дата меньше начальной",
+
+	adminAccessGranted: func(ttl string) string {
+		return fmt.Sprintf("🔐 Права администратора выданы на %s.\nОтправьте /help, чтобы увидеть доступные команды.", ttl)
+	},
+	adminHelpText: "🛠 Команды администратора:\n" +
+		"• /help — показать список команд администратора\n" +
+		"• /version — показать версию бота",
+	adminVersion: func(version string) string {
+		return fmt.Sprintf("Версия бота: %s", version)
+	},
 }
 
 func messagesFor(loc Locale) localeMessages {

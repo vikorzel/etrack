@@ -29,6 +29,8 @@ type mockSender struct {
 	editedMsgs   []tgbot.EditMessageTextParams
 	callbacks    []tgbot.AnswerCallbackQueryParams
 	documents    []sentDoc
+	deletedMsgs  []tgbot.DeleteMessageParams
+	deleteErr    error
 	nextMsgID    int
 }
 
@@ -69,6 +71,14 @@ func (m *mockSender) SendDocument(_ context.Context, params *tgbot.SendDocumentP
 		content:  string(raw),
 	})
 	return &models.Message{ID: m.nextMsgID}, nil
+}
+
+func (m *mockSender) DeleteMessage(_ context.Context, params *tgbot.DeleteMessageParams) (bool, error) {
+	m.deletedMsgs = append(m.deletedMsgs, *params)
+	if m.deleteErr != nil {
+		return false, m.deleteErr
+	}
+	return true, nil
 }
 
 func newTestHandler(t *testing.T, now time.Time) (*Handler, *storage.SQLiteStore, *mockSender) {
@@ -660,5 +670,191 @@ func TestWeighInLocalizationRussian(t *testing.T) {
 	h.HandleUpdate(ctx, sender, cbUpdateLang("ru4", 60, 60, "ru", 602, "weight:cancel"))
 	if sender.editedMsgs[len(sender.editedMsgs)-1].Text != ruMessages.weightCancelledText {
 		t.Fatalf("expected Russian weightCancelledText, got %q", sender.editedMsgs[len(sender.editedMsgs)-1].Text)
+	}
+}
+
+func newAdminTestHandler(t *testing.T, clock *time.Time, passphrase string, ttl time.Duration, version string) (*Handler, *mockSender) {
+	t.Helper()
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "admin_test.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var opts []HandlerOption
+	if passphrase != "" || ttl > 0 {
+		opts = append(opts, WithAdmin(passphrase, ttl))
+	}
+	if version != "" {
+		opts = append(opts, WithVersion(version))
+	}
+	h := NewHandler(store, time.UTC, config.DefaultWeighInInterval, opts...)
+	h.now = func() time.Time { return *clock }
+	return h, &mockSender{nextMsgID: 100}
+}
+
+func TestAdminPassphraseAuthDeleteHelpVersionAndExpiration(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	h, sender := newAdminTestHandler(t, &now, "open-sesame", 10*time.Minute, "v1.2.3")
+	ctx := context.Background()
+
+	// Non-admin /help gets standard welcome, /version gets unknownInputHint.
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "/help"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.welcomeText {
+		t.Fatalf("non-admin /help = %q, want welcomeText", sender.sentMessages[len(sender.sentMessages)-1].Text)
+	}
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "/version"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.unknownInputHint {
+		t.Fatalf("non-admin /version = %q, want unknownInputHint", sender.sentMessages[len(sender.sentMessages)-1].Text)
+	}
+
+	// User 10 sends passphrase with surrounding whitespace.
+	passMsg := msgUpdate(10, 10, "  open-sesame  ")
+	passMsg.Message.ID = 777
+	h.HandleUpdate(ctx, sender, passMsg)
+
+	if len(sender.deletedMsgs) != 1 {
+		t.Fatalf("deletedMsgs count = %d, want 1", len(sender.deletedMsgs))
+	}
+	if sender.deletedMsgs[0].ChatID != int64(10) || sender.deletedMsgs[0].MessageID != 777 {
+		t.Fatalf("deletedMsgs[0] = %+v, want chatID=10 msgID=777", sender.deletedMsgs[0])
+	}
+	grantMsg := sender.sentMessages[len(sender.sentMessages)-1].Text
+	if !strings.Contains(grantMsg, "10m0s") || !strings.Contains(grantMsg, "/help") {
+		t.Fatalf("grant confirmation = %q, want TTL and /help", grantMsg)
+	}
+
+	// Active admin /help lists admin commands including /help and /version.
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "/help"))
+	helpMsg := sender.sentMessages[len(sender.sentMessages)-1].Text
+	if helpMsg != enMessages.adminHelpText || !strings.Contains(helpMsg, "/version") || !strings.Contains(helpMsg, "/help") {
+		t.Fatalf("admin /help = %q, want adminHelpText", helpMsg)
+	}
+
+	// Active admin /version returns tagged version.
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "/version"))
+	verMsg := sender.sentMessages[len(sender.sentMessages)-1].Text
+	if verMsg != enMessages.adminVersion("v1.2.3") {
+		t.Fatalf("admin /version = %q, want %q", verMsg, enMessages.adminVersion("v1.2.3"))
+	}
+
+	// User 20 is NOT admin (per-user isolation).
+	h.HandleUpdate(ctx, sender, msgUpdate(20, 20, "/help"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.welcomeText {
+		t.Fatalf("user 20 /help = %q, want welcomeText", sender.sentMessages[len(sender.sentMessages)-1].Text)
+	}
+	h.HandleUpdate(ctx, sender, msgUpdate(20, 20, "/version"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.unknownInputHint {
+		t.Fatalf("user 20 /version = %q, want unknownInputHint", sender.sentMessages[len(sender.sentMessages)-1].Text)
+	}
+
+	// Advance 8 minutes and re-enter passphrase to refresh session.
+	now = now.Add(8 * time.Minute)
+	refreshMsg := msgUpdate(10, 10, "open-sesame")
+	refreshMsg.Message.ID = 778
+	h.HandleUpdate(ctx, sender, refreshMsg)
+	if len(sender.deletedMsgs) != 2 || sender.deletedMsgs[1].MessageID != 778 {
+		t.Fatalf("expected refresh passphrase message 778 deleted, got %+v", sender.deletedMsgs)
+	}
+
+	// Advance 5 minutes (13m total, 5m after refresh) -> still admin.
+	now = now.Add(5 * time.Minute)
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "/version"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.adminVersion("v1.2.3") {
+		t.Fatalf("expected refreshed admin session to remain active")
+	}
+
+	// Advance another 5 minutes (exact 10m after refresh) -> expired.
+	now = now.Add(5 * time.Minute)
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "/help"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.welcomeText {
+		t.Fatalf("expired admin /help = %q, want welcomeText", sender.sentMessages[len(sender.sentMessages)-1].Text)
+	}
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "/version"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.unknownInputHint {
+		t.Fatalf("expired admin /version = %q, want unknownInputHint", sender.sentMessages[len(sender.sentMessages)-1].Text)
+	}
+}
+
+func TestAdminPassphraseDeleteFailureToleranceAndDefaultDevVersion(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	h, sender := newAdminTestHandler(t, &now, "secret123", 15*time.Minute, "")
+	sender.deleteErr = errors.New("message can't be deleted")
+	ctx := context.Background()
+
+	h.HandleUpdate(ctx, sender, msgUpdate(11, 11, "secret123"))
+	if len(sender.deletedMsgs) != 1 {
+		t.Fatalf("expected DeleteMessage to be attempted")
+	}
+	if !strings.Contains(sender.sentMessages[len(sender.sentMessages)-1].Text, "Admin access granted") {
+		t.Fatalf("expected admin grant despite delete error, got %q", sender.sentMessages[len(sender.sentMessages)-1].Text)
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdate(11, 11, "/version"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != enMessages.adminVersion("dev") {
+		t.Fatalf("default /version = %q, want %q", sender.sentMessages[len(sender.sentMessages)-1].Text, enMessages.adminVersion("dev"))
+	}
+}
+
+func TestAdminPassphrasePreemptsPendingInput(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	h, sender := newAdminTestHandler(t, &now, "secret-pass", 15*time.Minute, "v2.0.0")
+	ctx := context.Background()
+
+	// Put user in awaitingWeight state.
+	h.setAwaitingWeight(12, true)
+	h.HandleUpdate(ctx, sender, msgUpdate(12, 12, "secret-pass"))
+
+	if len(sender.deletedMsgs) != 1 {
+		t.Fatalf("expected passphrase message deleted while awaiting weight")
+	}
+	if h.isAwaitingWeight(12) {
+		t.Fatalf("expected awaitingWeight cleared after passphrase auth")
+	}
+	if !h.isAdmin(12) {
+		t.Fatalf("expected user 12 to be granted admin")
+	}
+
+	// Put user in awaitingRange state.
+	h.setAwaitingRange(12, true)
+	h.HandleUpdate(ctx, sender, msgUpdate(12, 12, "secret-pass"))
+	if h.isAwaitingRange(12) {
+		t.Fatalf("expected awaitingRange cleared after passphrase auth")
+	}
+}
+
+func TestAdminDisabledWhenPassphraseEmpty(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	h, sender := newAdminTestHandler(t, &now, "", 15*time.Minute, "v1.0.0")
+	ctx := context.Background()
+
+	h.HandleUpdate(ctx, sender, msgUpdate(13, 13, ""))
+	h.HandleUpdate(ctx, sender, msgUpdate(13, 13, "   "))
+	if len(sender.deletedMsgs) != 0 {
+		t.Fatalf("expected 0 deleted messages when admin passphrase is empty, got %d", len(sender.deletedMsgs))
+	}
+	if h.isAdmin(13) {
+		t.Fatalf("expected user 13 not to be admin when passphrase is empty")
+	}
+}
+
+func TestAdminLocalizationRussian(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	h, sender := newAdminTestHandler(t, &now, "ru-secret", 5*time.Minute, "v1.5.0")
+	ctx := context.Background()
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(14, 14, "ru", "ru-secret"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != ruMessages.adminAccessGranted((5 * time.Minute).String()) {
+		t.Fatalf("ru grant = %q, want %q", sender.sentMessages[len(sender.sentMessages)-1].Text, ruMessages.adminAccessGranted((5 * time.Minute).String()))
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(14, 14, "ru", "/help"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != ruMessages.adminHelpText {
+		t.Fatalf("ru /help = %q, want %q", sender.sentMessages[len(sender.sentMessages)-1].Text, ruMessages.adminHelpText)
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(14, 14, "ru", "/version"))
+	if sender.sentMessages[len(sender.sentMessages)-1].Text != ruMessages.adminVersion("v1.5.0") {
+		t.Fatalf("ru /version = %q, want %q", sender.sentMessages[len(sender.sentMessages)-1].Text, ruMessages.adminVersion("v1.5.0"))
 	}
 }

@@ -19,6 +19,9 @@ const (
 	// DefaultWeighInInterval is the default number of meal records between weigh-in prompts.
 	DefaultWeighInInterval = 15
 
+	// DefaultAdminSessionTTL is the default duration of an authenticated admin session.
+	DefaultAdminSessionTTL = 15 * time.Minute
+
 	defaultDBPath       = "meals.db"
 	defaultPBCollection = "configs"
 	defaultPBApp        = "meal-bot"
@@ -30,6 +33,8 @@ type Config struct {
 	DBPath          string
 	Location        *time.Location
 	WeighInInterval int
+	AdminPassphrase string
+	AdminSessionTTL time.Duration
 	Source          string
 }
 
@@ -43,6 +48,8 @@ type pbConfigRecord struct {
 	DBPath           string `json:"db_path"`
 	BotTimezone      string `json:"bot_timezone"`
 	WeighInInterval  int    `json:"weigh_in_interval"`
+	AdminPassphrase  string `json:"admin_passphrase"`
+	AdminSessionTTL  string `json:"admin_session_ttl"`
 }
 
 // Load reads configuration from PocketBase when PB_CONFIG_HOST is set,
@@ -98,6 +105,8 @@ func loadWithClient(ctx context.Context, envPath string, client *http.Client) (C
 		lookup("DB_PATH"),
 		lookup("BOT_TIMEZONE"),
 		weighInInterval,
+		lookup("ADMIN_PASSPHRASE"),
+		lookup("ADMIN_SESSION_TTL"),
 		"env",
 	)
 }
@@ -142,7 +151,7 @@ func loadFromPocketBase(ctx context.Context, client *http.Client, host, collecti
 	}
 
 	rec := payload.Items[0]
-	return buildConfig(rec.TelegramBotToken, rec.DBPath, rec.BotTimezone, rec.WeighInInterval, "pocketbase")
+	return buildConfig(rec.TelegramBotToken, rec.DBPath, rec.BotTimezone, rec.WeighInInterval, rec.AdminPassphrase, rec.AdminSessionTTL, "pocketbase")
 }
 
 func normalizePBEndpoint(host, collection, appName string) (string, error) {
@@ -178,7 +187,7 @@ func normalizePBEndpoint(host, collection, appName string) (string, error) {
 	return u.String(), nil
 }
 
-func buildConfig(token, dbPath, tz string, weighInInterval int, source string) (Config, error) {
+func buildConfig(token, dbPath, tz string, weighInInterval int, adminPassphrase, adminSessionTTL, source string) (Config, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		if source == "pocketbase" {
@@ -211,11 +220,26 @@ func buildConfig(token, dbPath, tz string, weighInInterval int, source string) (
 		weighInInterval = DefaultWeighInInterval
 	}
 
+	adminPassphrase = strings.TrimSpace(adminPassphrase)
+	sessionTTL := DefaultAdminSessionTTL
+	if rawTTL := strings.TrimSpace(adminSessionTTL); rawTTL != "" {
+		parsed, err := time.ParseDuration(rawTTL)
+		if err != nil || parsed <= 0 {
+			if source == "pocketbase" {
+				return Config{}, fmt.Errorf("invalid admin_session_ttl %q in PocketBase config record: must be a positive duration", rawTTL)
+			}
+			return Config{}, fmt.Errorf("invalid ADMIN_SESSION_TTL %q: must be a positive duration", rawTTL)
+		}
+		sessionTTL = parsed
+	}
+
 	return Config{
 		Token:           token,
 		DBPath:          dbPath,
 		Location:        loc,
 		WeighInInterval: weighInInterval,
+		AdminPassphrase: adminPassphrase,
+		AdminSessionTTL: sessionTTL,
 		Source:          source,
 	}, nil
 }

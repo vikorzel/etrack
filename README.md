@@ -30,6 +30,8 @@
 | `db_path` | `Text` | Нет | Путь к SQLite-файлу (по умолчанию `meals.db`) |
 | `bot_timezone` | `Text` | Нет | IANA-таймзона (например `Europe/Moscow`, по умолчанию локальная ОС) |
 | `weigh_in_interval` | `Number` | Нет | Через сколько записей приёмов пищи предлагать взвеситься (по умолчанию `15`) |
+| `admin_passphrase` | `Text` | Нет | Парольная фраза для временного доступа в админ-панель (если пусто — отключена) |
+| `admin_session_ttl` | `Text` | Нет | Длительность админ-сессии в формате Go duration (например `15m`, `1h`; по умолчанию `15m`) |
 
 Рекомендуемые API-правила коллекции для внутренней сети:
 - `List/Search` и `View`: пустая строка `""` (открытое чтение внутри приватной сети)
@@ -43,7 +45,9 @@
   "telegram_bot_token": "123456789:replace-with-your-bot-token",
   "db_path": "meals.db",
   "bot_timezone": "Europe/Moscow",
-  "weigh_in_interval": 15
+  "weigh_in_interval": 15,
+  "admin_passphrase": "replace-with-admin-passphrase",
+  "admin_session_ttl": "15m"
 }
 ```
 
@@ -79,6 +83,8 @@ cp .env.example .env
 | `DB_PATH` | Нет | `meals.db` | Путь к файлу SQLite |
 | `BOT_TIMEZONE` | Нет | Локальный пояс ОС | IANA-таймзона (например `Europe/Moscow`, `UTC`) |
 | `WEIGH_IN_INTERVAL` | Нет | `15` | Через сколько записей приёмов пищи предлагать взвеситься |
+| `ADMIN_PASSPHRASE` | Нет | — | Парольная фраза для временного доступа в админ-панель (если не задана — отключена) |
+| `ADMIN_SESSION_TTL` | Нет | `15m` | Длительность админ-сессии в формате Go duration (например `30m`, `1h`) |
 
 ## Запуск и сборка
 

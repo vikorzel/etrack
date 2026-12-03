@@ -74,3 +74,34 @@ func (h *Handler) releaseSaveKey(chatID int64, messageID int) {
 	defer h.mu.Unlock()
 	delete(h.savedMsgKeys, key)
 }
+
+func (h *Handler) grantAdmin(userID int64) time.Time {
+	now := h.now()
+	expiresAt := now.Add(h.adminSessionTTL)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, exp := range h.adminSessions {
+		if !now.Before(exp) {
+			delete(h.adminSessions, id)
+		}
+	}
+	h.adminSessions[userID] = expiresAt
+	return expiresAt
+}
+
+func (h *Handler) isAdmin(userID int64) bool {
+	now := h.now()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	expiresAt, ok := h.adminSessions[userID]
+	if !ok {
+		return false
+	}
+	if !now.Before(expiresAt) {
+		delete(h.adminSessions, userID)
+		return false
+	}
+	return true
+}

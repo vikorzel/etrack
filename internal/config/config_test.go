@@ -36,6 +36,8 @@ func unsetConfigEnv(t *testing.T) {
 		"DB_PATH",
 		"BOT_TIMEZONE",
 		"WEIGH_IN_INTERVAL",
+		"ADMIN_PASSPHRASE",
+		"ADMIN_SESSION_TTL",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -69,6 +71,12 @@ func TestLoadFromEnvFileAndDefaults(t *testing.T) {
 	}
 	if cfg.WeighInInterval != DefaultWeighInInterval {
 		t.Fatalf("WeighInInterval = %d, want %d", cfg.WeighInInterval, DefaultWeighInInterval)
+	}
+	if cfg.AdminPassphrase != "" {
+		t.Fatalf("AdminPassphrase = %q, want empty", cfg.AdminPassphrase)
+	}
+	if cfg.AdminSessionTTL != DefaultAdminSessionTTL {
+		t.Fatalf("AdminSessionTTL = %v, want %v", cfg.AdminSessionTTL, DefaultAdminSessionTTL)
 	}
 	if cfg.Source != "env" {
 		t.Fatalf("Source = %q, want %q", cfg.Source, "env")
@@ -349,6 +357,27 @@ func TestLoadFromPocketBaseErrors(t *testing.T) {
 				return jsonResponse(http.StatusOK, `{"items":[{"app":"meal-bot","telegram_bot_token":"tok","weigh_in_interval":-5}]}`), nil
 			},
 		},
+		{
+			name: "invalid admin_session_ttl in record",
+			host: "http://pb.internal:8090",
+			transport: func(*http.Request) (*http.Response, error) {
+				return jsonResponse(http.StatusOK, `{"items":[{"app":"meal-bot","telegram_bot_token":"tok","admin_session_ttl":"not-a-duration"}]}`), nil
+			},
+		},
+		{
+			name: "zero admin_session_ttl in record",
+			host: "http://pb.internal:8090",
+			transport: func(*http.Request) (*http.Response, error) {
+				return jsonResponse(http.StatusOK, `{"items":[{"app":"meal-bot","telegram_bot_token":"tok","admin_session_ttl":"0s"}]}`), nil
+			},
+		},
+		{
+			name: "negative admin_session_ttl in record",
+			host: "http://pb.internal:8090",
+			transport: func(*http.Request) (*http.Response, error) {
+				return jsonResponse(http.StatusOK, `{"items":[{"app":"meal-bot","telegram_bot_token":"tok","admin_session_ttl":"-5m"}]}`), nil
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -363,5 +392,65 @@ func TestLoadFromPocketBaseErrors(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestLoadAdminConfigLocal(t *testing.T) {
+	t.Run("custom passphrase and ttl", func(t *testing.T) {
+		unsetConfigEnv(t)
+		t.Setenv("TELEGRAM_BOT_TOKEN", "ok")
+		t.Setenv("ADMIN_PASSPHRASE", "  super-secret  ")
+		t.Setenv("ADMIN_SESSION_TTL", "30m")
+
+		cfg, err := Load(context.Background(), "")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.AdminPassphrase != "super-secret" {
+			t.Fatalf("AdminPassphrase = %q, want %q", cfg.AdminPassphrase, "super-secret")
+		}
+		if cfg.AdminSessionTTL != 30*time.Minute {
+			t.Fatalf("AdminSessionTTL = %v, want 30m", cfg.AdminSessionTTL)
+		}
+	})
+
+	for _, raw := range []string{"abc", "0s", "-10m", "15"} {
+		t.Run("invalid_ttl_"+raw, func(t *testing.T) {
+			unsetConfigEnv(t)
+			t.Setenv("TELEGRAM_BOT_TOKEN", "ok")
+			t.Setenv("ADMIN_SESSION_TTL", raw)
+			if _, err := Load(context.Background(), ""); err == nil {
+				t.Fatalf("expected error for ADMIN_SESSION_TTL=%q", raw)
+			}
+		})
+	}
+}
+
+func TestLoadAdminConfigPocketBase(t *testing.T) {
+	unsetConfigEnv(t)
+	t.Setenv("PB_CONFIG_HOST", "http://pb.internal:8090")
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{
+				"items": [{
+					"app": "meal-bot",
+					"telegram_bot_token": "tok",
+					"admin_passphrase": "pb-secret-passphrase",
+					"admin_session_ttl": "1h"
+				}]
+			}`), nil
+		}),
+	}
+
+	cfg, err := loadWithClient(context.Background(), "", client)
+	if err != nil {
+		t.Fatalf("loadWithClient() error = %v", err)
+	}
+	if cfg.AdminPassphrase != "pb-secret-passphrase" {
+		t.Fatalf("AdminPassphrase = %q, want %q", cfg.AdminPassphrase, "pb-secret-passphrase")
+	}
+	if cfg.AdminSessionTTL != time.Hour {
+		t.Fatalf("AdminSessionTTL = %v, want 1h", cfg.AdminSessionTTL)
 	}
 }
