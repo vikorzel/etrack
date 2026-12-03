@@ -126,6 +126,81 @@ func TestCountMealsIsolationAndValidation(t *testing.T) {
 	}
 }
 
+func TestCountMealsSinceLastWeight(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	if _, err := store.CountMealsSinceLastWeight(ctx, 0); err == nil {
+		t.Fatal("expected error for user_id=0")
+	}
+
+	// No meals and no weights -> 0.
+	count, err := store.CountMealsSinceLastWeight(ctx, 100)
+	if err != nil || count != 0 {
+		t.Fatalf("CountMealsSinceLastWeight(100) = %d, %v; want 0, nil", count, err)
+	}
+
+	base := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+
+	// 4 meals with no weight recorded yet -> 4.
+	for i := 0; i < 4; i++ {
+		if _, err := store.SaveMeal(ctx, Meal{
+			UserID:        100,
+			RecordedAt:    base.Add(time.Duration(i) * time.Minute),
+			SatietyBefore: 3,
+			SatietyAfter:  7,
+		}); err != nil {
+			t.Fatalf("SaveMeal #%d: %v", i, err)
+		}
+	}
+	count, err = store.CountMealsSinceLastWeight(ctx, 100)
+	if err != nil || count != 4 {
+		t.Fatalf("CountMealsSinceLastWeight(100) before weight = %d, %v; want 4, nil", count, err)
+	}
+
+	// Weight recorded by another user does not affect user 100.
+	if _, err := store.SaveWeight(ctx, Weight{
+		UserID:     200,
+		RecordedAt: base.Add(5 * time.Minute),
+		WeightKg:   65.0,
+	}); err != nil {
+		t.Fatalf("SaveWeight user 200: %v", err)
+	}
+	count, err = store.CountMealsSinceLastWeight(ctx, 100)
+	if err != nil || count != 4 {
+		t.Fatalf("CountMealsSinceLastWeight(100) after user 200 weight = %d, %v; want 4, nil", count, err)
+	}
+
+	// User 100 records a weight at the same second as meal #4 -> 0 meals since last weight.
+	if _, err := store.SaveWeight(ctx, Weight{
+		UserID:     100,
+		RecordedAt: base.Add(3 * time.Minute),
+		WeightKg:   72.5,
+	}); err != nil {
+		t.Fatalf("SaveWeight user 100: %v", err)
+	}
+	count, err = store.CountMealsSinceLastWeight(ctx, 100)
+	if err != nil || count != 0 {
+		t.Fatalf("CountMealsSinceLastWeight(100) right after weight = %d, %v; want 0, nil", count, err)
+	}
+
+	// 2 meals strictly after the weight -> 2.
+	for i := 1; i <= 2; i++ {
+		if _, err := store.SaveMeal(ctx, Meal{
+			UserID:        100,
+			RecordedAt:    base.Add(time.Duration(3+i) * time.Minute),
+			SatietyBefore: 4,
+			SatietyAfter:  8,
+		}); err != nil {
+			t.Fatalf("SaveMeal after weight #%d: %v", i, err)
+		}
+	}
+	count, err = store.CountMealsSinceLastWeight(ctx, 100)
+	if err != nil || count != 2 {
+		t.Fatalf("CountMealsSinceLastWeight(100) after 2 new meals = %d, %v; want 2, nil", count, err)
+	}
+}
+
 func TestSaveAndListWeightsWithIsolationAndBounds(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()

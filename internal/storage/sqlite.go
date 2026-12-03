@@ -194,6 +194,29 @@ func (s *SQLiteStore) CountMeals(ctx context.Context, userID int64) (int, error)
 	return count, nil
 }
 
+// CountMealsSinceLastWeight returns the number of meals recorded for userID strictly after
+// their latest weight entry, or the total number of meals if no weight has been recorded yet.
+func (s *SQLiteStore) CountMealsSinceLastWeight(ctx context.Context, userID int64) (int, error) {
+	if userID == 0 {
+		return 0, errors.New("user_id must be non-zero")
+	}
+
+	const query = `
+WITH last_weight AS (
+	SELECT MAX(recorded_at) AS ts FROM weights WHERE user_id = ?
+)
+SELECT COUNT(*)
+FROM meals, last_weight
+WHERE meals.user_id = ?
+  AND (last_weight.ts IS NULL OR meals.recorded_at > last_weight.ts)`
+
+	var count int
+	if err := s.db.QueryRowContext(ctx, query, userID, userID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count meals since last weight: %w", err)
+	}
+	return count, nil
+}
+
 // SaveWeight validates and inserts a body-weight record, returning its generated row ID.
 func (s *SQLiteStore) SaveWeight(ctx context.Context, weight Weight) (int64, error) {
 	if weight.UserID == 0 {

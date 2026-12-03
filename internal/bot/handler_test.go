@@ -427,7 +427,7 @@ type countErrStore struct {
 	MealStore
 }
 
-func (s countErrStore) CountMeals(context.Context, int64) (int, error) {
+func (s countErrStore) CountMealsSinceLastWeight(context.Context, int64) (int, error) {
 	return 0, errors.New("count failed")
 }
 
@@ -445,6 +445,10 @@ func TestWeighInLocalizationMessagesPopulated(t *testing.T) {
 func TestPeriodicWeighInTriggerAndIsolation(t *testing.T) {
 	now := time.Date(2026, 11, 24, 10, 30, 0, 0, time.UTC)
 	h, _, sender := newTestHandlerWithInterval(t, now, 3)
+	h.now = func() time.Time {
+		now = now.Add(time.Minute)
+		return now
+	}
 	ctx := context.Background()
 
 	saveMeal := func(userID int64, msgID int) tgbot.EditMessageTextParams {
@@ -476,16 +480,38 @@ func TestPeriodicWeighInTriggerAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected weigh-in button: %+v", btn)
 	}
 
-	// Meals 4 and 5: no button; meal 6: triggers again.
-	if edit := saveMeal(10, 104); edit.ReplyMarkup != nil {
-		t.Fatalf("meal 4 should not attach ReplyMarkup, got %#v", edit.ReplyMarkup)
+	// Meal 4 (user did not weigh in on meal 3): weigh-in button still appears.
+	edit4 := saveMeal(10, 104)
+	if _, ok := edit4.ReplyMarkup.(*models.InlineKeyboardMarkup); !ok {
+		t.Fatalf("meal 4 expected weigh-in inline button while overdue, got %#v", edit4.ReplyMarkup)
 	}
-	if edit := saveMeal(10, 105); edit.ReplyMarkup != nil {
-		t.Fatalf("meal 5 should not attach ReplyMarkup, got %#v", edit.ReplyMarkup)
+
+	// Starting and cancelling weigh-in does not reset the counter.
+	h.HandleUpdate(ctx, sender, cbUpdate("w-start-cancel", 10, 10, 104, "weight:start"))
+	h.HandleUpdate(ctx, sender, cbUpdate("w-cancel", 10, 10, 104, "weight:cancel"))
+
+	// Meal 5: weigh-in button still appears.
+	edit5 := saveMeal(10, 105)
+	if _, ok := edit5.ReplyMarkup.(*models.InlineKeyboardMarkup); !ok {
+		t.Fatalf("meal 5 expected weigh-in inline button after cancelled weigh-in, got %#v", edit5.ReplyMarkup)
 	}
-	edit6 := saveMeal(10, 106)
-	if _, ok := edit6.ReplyMarkup.(*models.InlineKeyboardMarkup); !ok {
-		t.Fatalf("meal 6 expected weigh-in inline button, got %#v", edit6.ReplyMarkup)
+
+	// User weighs in after meal 5.
+	h.HandleUpdate(ctx, sender, cbUpdate("w-start-save", 10, 10, 105, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(10, 10, "72.5"))
+
+	// Meals 6 and 7 (1 and 2 meals after weigh-in): no button (even though meal 6 is a multiple of 3).
+	if edit := saveMeal(10, 106); edit.ReplyMarkup != nil {
+		t.Fatalf("meal 6 (1st after weigh-in) should not attach ReplyMarkup, got %#v", edit.ReplyMarkup)
+	}
+	if edit := saveMeal(10, 107); edit.ReplyMarkup != nil {
+		t.Fatalf("meal 7 (2nd after weigh-in) should not attach ReplyMarkup, got %#v", edit.ReplyMarkup)
+	}
+
+	// Meal 8 (3rd meal after weigh-in on meal 5): triggers weigh-in button again.
+	edit8 := saveMeal(10, 108)
+	if _, ok := edit8.ReplyMarkup.(*models.InlineKeyboardMarkup); !ok {
+		t.Fatalf("meal 8 (3rd after weigh-in) expected weigh-in inline button, got %#v", edit8.ReplyMarkup)
 	}
 }
 

@@ -74,10 +74,10 @@ func (h *Handler) saveMealCallback(cc callbackContext, payload string) {
 
 	var markup models.ReplyMarkup
 	if h.weighInInterval > 0 {
-		count, countErr := h.store.CountMeals(cc.ctx, cc.userID)
+		count, countErr := h.store.CountMealsSinceLastWeight(cc.ctx, cc.userID)
 		if countErr != nil {
-			log.Printf("count meals for user %d: %v", cc.userID, countErr)
-		} else if count > 0 && count%h.weighInInterval == 0 {
+			log.Printf("count meals since last weight for user %d: %v", cc.userID, countErr)
+		} else if count >= h.weighInInterval {
 			markup = weighInPromptKeyboard(cc.locale)
 		}
 	}
