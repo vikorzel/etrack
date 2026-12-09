@@ -16,11 +16,12 @@ import (
 
 // Meal represents one logged meal satiety measurement.
 type Meal struct {
-	ID            int64
-	UserID        int64
-	RecordedAt    time.Time
-	SatietyBefore int
-	SatietyAfter  int
+	ID                int64
+	UserID            int64
+	RecordedAt        time.Time
+	SatietyBefore     int
+	SatietyAfter      int
+	NextSatietyTarget *int
 }
 
 // Weight represents one logged body-weight measurement in kilograms.
@@ -78,7 +79,8 @@ CREATE TABLE IF NOT EXISTS meals (
 	user_id INTEGER NOT NULL,
 	recorded_at INTEGER NOT NULL,
 	satiety_before INTEGER NOT NULL CHECK(satiety_before BETWEEN 1 AND 10),
-	satiety_after INTEGER NOT NULL CHECK(satiety_after BETWEEN 1 AND 10)
+	satiety_after INTEGER NOT NULL CHECK(satiety_after BETWEEN 1 AND 10),
+	next_satiety_target INTEGER CHECK(next_satiety_target IS NULL OR next_satiety_target BETWEEN 1 AND 10)
 );
 CREATE INDEX IF NOT EXISTS idx_meals_user_time ON meals(user_id, recorded_at);
 CREATE TABLE IF NOT EXISTS weights (
@@ -94,7 +96,45 @@ CREATE INDEX IF NOT EXISTS idx_weights_user_time ON weights(user_id, recorded_at
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 
+	if err := ensureMealsNextTargetColumn(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate meals next_satiety_target column: %w", err)
+	}
+
 	return &SQLiteStore{db: db}, nil
+}
+
+func ensureMealsNextTargetColumn(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(meals)`)
+	if err != nil {
+		return fmt.Errorf("inspect meals table: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return fmt.Errorf("scan meals table_info: %w", err)
+		}
+		if name == "next_satiety_target" {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate meals table_info: %w", err)
+	}
+
+	if _, err := db.Exec(`ALTER TABLE meals ADD COLUMN next_satiety_target INTEGER CHECK(next_satiety_target IS NULL OR next_satiety_target BETWEEN 1 AND 10)`); err != nil {
+		return fmt.Errorf("add next_satiety_target column: %w", err)
+	}
+	return nil
 }
 
 // Close closes the underlying database connection.
@@ -116,17 +156,25 @@ func (s *SQLiteStore) SaveMeal(ctx context.Context, meal Meal) (int64, error) {
 	if meal.SatietyAfter < 1 || meal.SatietyAfter > 10 {
 		return 0, fmt.Errorf("satiety_after %d out of range [1, 10]", meal.SatietyAfter)
 	}
+	var nextTarget any
+	if meal.NextSatietyTarget != nil {
+		if *meal.NextSatietyTarget < 1 || *meal.NextSatietyTarget > 10 {
+			return 0, fmt.Errorf("next_satiety_target %d out of range [1, 10]", *meal.NextSatietyTarget)
+		}
+		nextTarget = *meal.NextSatietyTarget
+	}
 	if meal.RecordedAt.IsZero() {
 		meal.RecordedAt = time.Now().UTC()
 	}
 
 	res, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO meals (user_id, recorded_at, satiety_before, satiety_after) VALUES (?, ?, ?, ?)`,
+		`INSERT INTO meals (user_id, recorded_at, satiety_before, satiety_after, next_satiety_target) VALUES (?, ?, ?, ?, ?)`,
 		meal.UserID,
 		meal.RecordedAt.UTC().Unix(),
 		meal.SatietyBefore,
 		meal.SatietyAfter,
+		nextTarget,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("insert meal: %w", err)
@@ -146,7 +194,7 @@ func (s *SQLiteStore) ListMeals(ctx context.Context, userID int64, from, to *tim
 	}
 
 	var b strings.Builder
-	b.WriteString(`SELECT id, user_id, recorded_at, satiety_before, satiety_after FROM meals WHERE user_id = ?`)
+	b.WriteString(`SELECT id, user_id, recorded_at, satiety_before, satiety_after, next_satiety_target FROM meals WHERE user_id = ?`)
 	args := []any{userID}
 
 	if from != nil {
@@ -169,16 +217,81 @@ func (s *SQLiteStore) ListMeals(ctx context.Context, userID int64, from, to *tim
 	for rows.Next() {
 		var m Meal
 		var ts int64
-		if err := rows.Scan(&m.ID, &m.UserID, &ts, &m.SatietyBefore, &m.SatietyAfter); err != nil {
+		var nextTarget sql.NullInt64
+		if err := rows.Scan(&m.ID, &m.UserID, &ts, &m.SatietyBefore, &m.SatietyAfter, &nextTarget); err != nil {
 			return nil, fmt.Errorf("scan meal row: %w", err)
 		}
 		m.RecordedAt = time.Unix(ts, 0).UTC()
+		if nextTarget.Valid {
+			val := int(nextTarget.Int64)
+			m.NextSatietyTarget = &val
+		}
 		meals = append(meals, m)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate meal rows: %w", err)
 	}
 	return meals, nil
+}
+
+// LatestMeal returns the most recently recorded meal for userID, or nil if none exist.
+func (s *SQLiteStore) LatestMeal(ctx context.Context, userID int64) (*Meal, error) {
+	if userID == 0 {
+		return nil, errors.New("user_id must be non-zero")
+	}
+
+	var m Meal
+	var ts int64
+	var nextTarget sql.NullInt64
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, user_id, recorded_at, satiety_before, satiety_after, next_satiety_target FROM meals WHERE user_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1`,
+		userID,
+	).Scan(&m.ID, &m.UserID, &ts, &m.SatietyBefore, &m.SatietyAfter, &nextTarget)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query latest meal: %w", err)
+	}
+	m.RecordedAt = time.Unix(ts, 0).UTC()
+	if nextTarget.Valid {
+		val := int(nextTarget.Int64)
+		m.NextSatietyTarget = &val
+	}
+	return &m, nil
+}
+
+// SetMealNextTarget saves the user's desired satiety level for the next meal on an existing meal record.
+func (s *SQLiteStore) SetMealNextTarget(ctx context.Context, userID, mealID int64, target int) error {
+	if userID == 0 {
+		return errors.New("user_id must be non-zero")
+	}
+	if mealID <= 0 {
+		return fmt.Errorf("meal_id %d must be positive", mealID)
+	}
+	if target < 1 || target > 10 {
+		return fmt.Errorf("next_satiety_target %d out of range [1, 10]", target)
+	}
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE meals SET next_satiety_target = ? WHERE id = ? AND user_id = ?`,
+		target,
+		mealID,
+		userID,
+	)
+	if err != nil {
+		return fmt.Errorf("update next_satiety_target: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read rows affected: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("meal %d not found for user %d", mealID, userID)
+	}
+	return nil
 }
 
 // CountMeals returns the total number of persisted meal records for userID.

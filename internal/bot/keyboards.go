@@ -44,6 +44,17 @@ func satietyAfterKeyboard(locale Locale, before int) *models.InlineKeyboardMarku
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
+func nextTargetKeyboard(locale Locale, mealID int64) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("meal:target:%d:%d", mealID, n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnSkip, CallbackData: "meal:target:skip"},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
 func scaleRows(callbackFor func(int) string) [][]models.InlineKeyboardButton {
 	row1 := make([]models.InlineKeyboardButton, 0, 5)
 	row2 := make([]models.InlineKeyboardButton, 0, 5)

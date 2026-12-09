@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -267,5 +268,113 @@ func TestSaveWeightRejectsInvalidInput(t *testing.T) {
 		if _, err := store.SaveWeight(ctx, tc); err == nil {
 			t.Errorf("case %d (%+v): expected validation error, got nil", i, tc)
 		}
+	}
+}
+
+func TestLatestMealAndSetMealNextTarget(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	latest, err := store.LatestMeal(ctx, 100)
+	if err != nil {
+		t.Fatalf("LatestMeal empty: %v", err)
+	}
+	if latest != nil {
+		t.Fatalf("LatestMeal empty = %+v, want nil", latest)
+	}
+
+	t1 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
+	id1, err := store.SaveMeal(ctx, Meal{UserID: 100, RecordedAt: t1, SatietyBefore: 3, SatietyAfter: 7})
+	if err != nil {
+		t.Fatalf("SaveMeal 1: %v", err)
+	}
+	id2, err := store.SaveMeal(ctx, Meal{UserID: 100, RecordedAt: t2, SatietyBefore: 4, SatietyAfter: 8})
+	if err != nil {
+		t.Fatalf("SaveMeal 2: %v", err)
+	}
+
+	// Cross-user update must fail.
+	if err := store.SetMealNextTarget(ctx, 200, id2, 5); err == nil {
+		t.Fatal("expected error updating another user's meal")
+	}
+	// Out-of-range targets must fail.
+	if err := store.SetMealNextTarget(ctx, 100, id2, 0); err == nil {
+		t.Fatal("expected error for target=0")
+	}
+	if err := store.SetMealNextTarget(ctx, 100, id2, 11); err == nil {
+		t.Fatal("expected error for target=11")
+	}
+
+	if err := store.SetMealNextTarget(ctx, 100, id2, 4); err != nil {
+		t.Fatalf("SetMealNextTarget: %v", err)
+	}
+
+	latest, err = store.LatestMeal(ctx, 100)
+	if err != nil {
+		t.Fatalf("LatestMeal: %v", err)
+	}
+	if latest == nil || latest.ID != id2 {
+		t.Fatalf("LatestMeal = %+v, want id=%d", latest, id2)
+	}
+	if latest.NextSatietyTarget == nil || *latest.NextSatietyTarget != 4 {
+		t.Fatalf("LatestMeal.NextSatietyTarget = %v, want 4", latest.NextSatietyTarget)
+	}
+
+	meals, err := store.ListMeals(ctx, 100, nil, nil)
+	if err != nil {
+		t.Fatalf("ListMeals: %v", err)
+	}
+	if len(meals) != 2 || meals[0].ID != id1 || meals[0].NextSatietyTarget != nil {
+		t.Fatalf("unexpected first meal: %+v", meals)
+	}
+	if meals[1].NextSatietyTarget == nil || *meals[1].NextSatietyTarget != 4 {
+		t.Fatalf("unexpected second meal target: %+v", meals[1])
+	}
+}
+
+func TestLegacyMealsTableMigratesNextSatietyTarget(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	const legacySchema = `
+CREATE TABLE meals (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL,
+	recorded_at INTEGER NOT NULL,
+	satiety_before INTEGER NOT NULL CHECK(satiety_before BETWEEN 1 AND 10),
+	satiety_after INTEGER NOT NULL CHECK(satiety_after BETWEEN 1 AND 10)
+);
+INSERT INTO meals (user_id, recorded_at, satiety_before, satiety_after) VALUES (42, 1700000000, 3, 8);`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	store, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore migration: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	latest, err := store.LatestMeal(ctx, 42)
+	if err != nil {
+		t.Fatalf("LatestMeal after migration: %v", err)
+	}
+	if latest == nil || latest.SatietyBefore != 3 || latest.NextSatietyTarget != nil {
+		t.Fatalf("unexpected migrated meal: %+v", latest)
+	}
+	if err := store.SetMealNextTarget(ctx, 42, latest.ID, 5); err != nil {
+		t.Fatalf("SetMealNextTarget after migration: %v", err)
+	}
+	latest, err = store.LatestMeal(ctx, 42)
+	if err != nil || latest.NextSatietyTarget == nil || *latest.NextSatietyTarget != 5 {
+		t.Fatalf("LatestMeal after SetMealNextTarget = %+v, err=%v", latest, err)
 	}
 }

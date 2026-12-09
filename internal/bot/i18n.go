@@ -38,6 +38,7 @@ type localeMessages struct {
 
 	btnCancel       string
 	btnBack         string
+	btnSkip         string
 	btnWeighIn      string
 	btnExport7d     string
 	btnExport30d    string
@@ -54,6 +55,11 @@ type localeMessages struct {
 	mealSavedConfirmation func(localTime string, before, after int, delta string) string
 	mealCancelledText     string
 
+	nextTargetPrompt     string
+	nextTargetSaved      func(target int) string
+	nextTargetSkipped    string
+	nextTargetComparison func(predicted, actual int) string
+
 	weightPrompt            string
 	weightInvalid           string
 	weightSavedConfirmation func(localTime string, weight string) string
@@ -66,6 +72,7 @@ type localeMessages struct {
 	cbSaveError     string
 	cbSaved         string
 	cbCancelled     string
+	cbSkipped       string
 	cbUnknownAction string
 
 	export7dLabel       func(from, to string) string
@@ -99,6 +106,7 @@ var enMessages = localeMessages{
 
 	btnCancel:       "❌ Cancel",
 	btnBack:         "⬅️ Back",
+	btnSkip:         "⏭ Skip",
 	btnWeighIn:      "⚖️ Weigh in",
 	btnExport7d:     "Last 7 days",
 	btnExport30d:    "Last 30 days",
@@ -126,6 +134,23 @@ var enMessages = localeMessages{
 	},
 	mealCancelledText: "Recording cancelled.",
 
+	nextTargetPrompt: "At what satiety level do you want to eat next time? (1 — very hungry, 10 — overstuffed):",
+	nextTargetSaved: func(target int) string {
+		return fmt.Sprintf("🎯 Next meal target saved: %d/10", target)
+	},
+	nextTargetSkipped: "Next meal target skipped.",
+	nextTargetComparison: func(predicted, actual int) string {
+		diff := actual - predicted
+		switch {
+		case diff == 0:
+			return fmt.Sprintf("🎯 Prediction vs actual: planned %d/10, actual %d/10 (exact match!)", predicted, actual)
+		case diff < 0:
+			return fmt.Sprintf("🎯 Prediction vs actual: planned %d/10, actual %d/10 (%s — hungrier than planned)", predicted, actual, formatSignedDelta(diff))
+		default:
+			return fmt.Sprintf("🎯 Prediction vs actual: planned %d/10, actual %d/10 (%s — less hungry than planned)", predicted, actual, formatSignedDelta(diff))
+		}
+	},
+
 	weightPrompt: "Enter your current weight in kg (e.g., 72.5).\n\n" +
 		"Send /cancel to cancel.",
 	weightInvalid: "Could not parse weight. Enter a number in kg greater than 0 and up to 500 (e.g., 72.5 or 72,5).\n\n" +
@@ -142,6 +167,7 @@ var enMessages = localeMessages{
 	cbSaveError:     "Failed to save",
 	cbSaved:         "Saved!",
 	cbCancelled:     "Cancelled",
+	cbSkipped:       "Skipped",
 	cbUnknownAction: "Unknown action",
 
 	export7dLabel: func(from, to string) string {
@@ -210,6 +236,7 @@ var ruMessages = localeMessages{
 
 	btnCancel:       "❌ Отмена",
 	btnBack:         "⬅️ Назад",
+	btnSkip:         "⏭ Пропустить",
 	btnWeighIn:      "⚖️ Взвеситься",
 	btnExport7d:     "За 7 дней",
 	btnExport30d:    "За 30 дней",
@@ -237,6 +264,23 @@ var ruMessages = localeMessages{
 	},
 	mealCancelledText: "Запись отменена.",
 
+	nextTargetPrompt: "На каком уровне сытости вы хотите поесть в следующий раз? (1 — очень голоден, 10 — переел):",
+	nextTargetSaved: func(target int) string {
+		return fmt.Sprintf("🎯 Цель на следующий приём пищи сохранена: %d/10", target)
+	},
+	nextTargetSkipped: "Выбор цели на следующий приём пищи пропущен.",
+	nextTargetComparison: func(predicted, actual int) string {
+		diff := actual - predicted
+		switch {
+		case diff == 0:
+			return fmt.Sprintf("🎯 План и факт: планировали %d/10, фактически %d/10 (точное попадание!)", predicted, actual)
+		case diff < 0:
+			return fmt.Sprintf("🎯 План и факт: планировали %d/10, фактически %d/10 (%s — голоднее, чем планировали)", predicted, actual, formatSignedDelta(diff))
+		default:
+			return fmt.Sprintf("🎯 План и факт: планировали %d/10, фактически %d/10 (%s — менее голодны, чем планировали)", predicted, actual, formatSignedDelta(diff))
+		}
+	},
+
 	weightPrompt: "Введите ваш текущий вес в кг (например, 72.5).\n\n" +
 		"Для отмены введите /cancel.",
 	weightInvalid: "Не удалось распознать вес. Введите число в кг больше 0 и не больше 500 (например, 72.5 или 72,5).\n\n" +
@@ -253,6 +297,7 @@ var ruMessages = localeMessages{
 	cbSaveError:     "Ошибка сохранения",
 	cbSaved:         "Сохранено!",
 	cbCancelled:     "Отменено",
+	cbSkipped:       "Пропущено",
 	cbUnknownAction: "Неизвестное действие",
 
 	export7dLabel: func(from, to string) string {

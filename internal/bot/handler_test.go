@@ -884,3 +884,139 @@ func TestAdminLocalizationRussian(t *testing.T) {
 		t.Fatalf("ru /version = %q, want %q", sender.sentMessages[len(sender.sentMessages)-1].Text, ruMessages.adminVersion("v1.5.0"))
 	}
 }
+
+func seedMeals(t *testing.T, store *storage.SQLiteStore, userID int64, count int, base time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < count; i++ {
+		if _, err := store.SaveMeal(ctx, storage.Meal{
+			UserID:        userID,
+			RecordedAt:    base.Add(time.Duration(i) * time.Hour),
+			SatietyBefore: 4,
+			SatietyAfter:  7,
+		}); err != nil {
+			t.Fatalf("seed meal #%d: %v", i, err)
+		}
+	}
+}
+
+func TestNextMealTargetPromptThreshold(t *testing.T) {
+	base := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	now := base.Add(25 * time.Hour)
+	h, store, sender := newTestHandlerWithInterval(t, now, 100)
+	ctx := context.Background()
+
+	// Seed 19 meals; saving the 20th must NOT trigger the next-meal target prompt.
+	seedMeals(t, store, 50, 19, base)
+
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-20", 50, 50, 200, "meal:after:3:7"))
+	if len(sender.sentMessages) != 0 {
+		t.Fatalf("expected no next-target prompt at 20 meals, got %d messages", len(sender.sentMessages))
+	}
+
+	// Saving the 21st meal (> 20) MUST trigger the next-meal target prompt.
+	h.now = func() time.Time { return now.Add(time.Hour) }
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-21", 50, 50, 201, "meal:after:4:8"))
+	if len(sender.sentMessages) != 1 {
+		t.Fatalf("expected 1 next-target prompt at 21 meals, got %d", len(sender.sentMessages))
+	}
+	prompt := sender.sentMessages[0]
+	if prompt.Text != enMessages.nextTargetPrompt {
+		t.Fatalf("prompt text = %q, want %q", prompt.Text, enMessages.nextTargetPrompt)
+	}
+	kb, ok := prompt.ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if !ok || len(kb.InlineKeyboard) != 3 {
+		t.Fatalf("expected 3-row inline keyboard (1-5, 6-10, skip), got %#v", prompt.ReplyMarkup)
+	}
+	if kb.InlineKeyboard[2][0].CallbackData != "meal:target:skip" {
+		t.Fatalf("skip callback = %q, want meal:target:skip", kb.InlineKeyboard[2][0].CallbackData)
+	}
+}
+
+func TestNextMealTargetSaveAndCompareOutcomes(t *testing.T) {
+	base := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	now := base.Add(30 * time.Hour)
+	h, store, sender := newTestHandlerWithInterval(t, now, 100)
+	ctx := context.Background()
+
+	seedMeals(t, store, 51, 20, base)
+
+	// Meal #21 saved -> triggers prompt.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-m21", 51, 51, 301, "meal:after:3:7"))
+	kb := sender.sentMessages[0].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	// Button "4" is index 3 in row 0.
+	target4CB := kb.InlineKeyboard[0][3].CallbackData
+
+	// User picks target 4 for next meal.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-t21", 51, 51, 401, target4CB))
+	lastEdit := sender.editedMsgs[len(sender.editedMsgs)-1]
+	if lastEdit.Text != enMessages.nextTargetSaved(4) {
+		t.Fatalf("target saved edit = %q, want %q", lastEdit.Text, enMessages.nextTargetSaved(4))
+	}
+
+	// Meal #22: actual before = 2 (< planned 4 -> hungrier than planned).
+	h.now = func() time.Time { return now.Add(time.Hour) }
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-m22", 51, 51, 302, "meal:after:2:7"))
+	m22Edit := sender.editedMsgs[len(sender.editedMsgs)-1].Text
+	if !strings.Contains(m22Edit, enMessages.nextTargetComparison(4, 2)) {
+		t.Fatalf("meal 22 confirmation missing hungrier comparison:\n%s", m22Edit)
+	}
+
+	// Set target 4 on meal #22, then Meal #23: actual before = 4 (exact match).
+	kb22 := sender.sentMessages[len(sender.sentMessages)-1].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-t22", 51, 51, 402, kb22.InlineKeyboard[0][3].CallbackData))
+	h.now = func() time.Time { return now.Add(2 * time.Hour) }
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-m23", 51, 51, 303, "meal:after:4:8"))
+	m23Edit := sender.editedMsgs[len(sender.editedMsgs)-1].Text
+	if !strings.Contains(m23Edit, enMessages.nextTargetComparison(4, 4)) {
+		t.Fatalf("meal 23 confirmation missing exact match comparison:\n%s", m23Edit)
+	}
+
+	// Set target 4 on meal #23, then Meal #24: actual before = 6 (> planned 4 -> less hungry).
+	kb23 := sender.sentMessages[len(sender.sentMessages)-1].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-t23", 51, 51, 403, kb23.InlineKeyboard[0][3].CallbackData))
+	h.now = func() time.Time { return now.Add(3 * time.Hour) }
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-m24", 51, 51, 304, "meal:after:6:8"))
+	m24Edit := sender.editedMsgs[len(sender.editedMsgs)-1].Text
+	if !strings.Contains(m24Edit, enMessages.nextTargetComparison(4, 6)) {
+		t.Fatalf("meal 24 confirmation missing less hungry comparison:\n%s", m24Edit)
+	}
+
+	// Skip target on meal #24 -> Meal #25 must NOT show a comparison.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-t24-skip", 51, 51, 404, "meal:target:skip"))
+	if sender.editedMsgs[len(sender.editedMsgs)-1].Text != enMessages.nextTargetSkipped {
+		t.Fatalf("skip edit = %q, want %q", sender.editedMsgs[len(sender.editedMsgs)-1].Text, enMessages.nextTargetSkipped)
+	}
+	h.now = func() time.Time { return now.Add(4 * time.Hour) }
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-m25", 51, 51, 305, "meal:after:5:8"))
+	m25Edit := sender.editedMsgs[len(sender.editedMsgs)-1].Text
+	if strings.Contains(m25Edit, "🎯") {
+		t.Fatalf("meal 25 should not have comparison after skipped target:\n%s", m25Edit)
+	}
+}
+
+func TestNextMealTargetLocalizationRussian(t *testing.T) {
+	base := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	now := base.Add(30 * time.Hour)
+	h, store, sender := newTestHandlerWithInterval(t, now, 100)
+	ctx := context.Background()
+
+	seedMeals(t, store, 52, 20, base)
+
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ru-21", 52, 52, "ru", 501, "meal:after:3:7"))
+	if len(sender.sentMessages) != 1 || sender.sentMessages[0].Text != ruMessages.nextTargetPrompt {
+		t.Fatalf("ru prompt = %+v, want %q", sender.sentMessages, ruMessages.nextTargetPrompt)
+	}
+	kb := sender.sentMessages[0].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ru-t21", 52, 52, "ru", 601, kb.InlineKeyboard[0][4].CallbackData))
+	if sender.editedMsgs[len(sender.editedMsgs)-1].Text != ruMessages.nextTargetSaved(5) {
+		t.Fatalf("ru saved = %q, want %q", sender.editedMsgs[len(sender.editedMsgs)-1].Text, ruMessages.nextTargetSaved(5))
+	}
+
+	h.now = func() time.Time { return now.Add(time.Hour) }
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ru-22", 52, 52, "ru", 502, "meal:after:3:8"))
+	m22Edit := sender.editedMsgs[len(sender.editedMsgs)-1].Text
+	if !strings.Contains(m22Edit, ruMessages.nextTargetComparison(5, 3)) {
+		t.Fatalf("ru comparison missing:\n%s", m22Edit)
+	}
+}

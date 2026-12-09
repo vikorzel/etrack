@@ -27,6 +27,9 @@ type Sender interface {
 type MealStore interface {
 	SaveMeal(ctx context.Context, meal storage.Meal) (int64, error)
 	ListMeals(ctx context.Context, userID int64, from, to *time.Time) ([]storage.Meal, error)
+	CountMeals(ctx context.Context, userID int64) (int, error)
+	LatestMeal(ctx context.Context, userID int64) (*storage.Meal, error)
+	SetMealNextTarget(ctx context.Context, userID, mealID int64, target int) error
 	CountMealsSinceLastWeight(ctx context.Context, userID int64) (int, error)
 	SaveWeight(ctx context.Context, weight storage.Weight) (int64, error)
 }
