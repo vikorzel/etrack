@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -376,5 +377,379 @@ INSERT INTO meals (user_id, recorded_at, satiety_before, satiety_after) VALUES (
 	latest, err = store.LatestMeal(ctx, 42)
 	if err != nil || latest.NextSatietyTarget == nil || *latest.NextSatietyTarget != 5 {
 		t.Fatalf("LatestMeal after SetMealNextTarget = %+v, err=%v", latest, err)
+	}
+	if latest.FinishedAt != nil || latest.Backdated {
+		t.Fatalf("legacy migrated meal should have nil FinishedAt and Backdated=false, got %+v", latest)
+	}
+
+	var userVersion int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if userVersion != 2 {
+		t.Fatalf("user_version = %d, want 2", userVersion)
+	}
+}
+
+func TestMealFinishedAtAndBackdatedRoundTrip(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	t1 := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	f1 := t1.Add(22 * time.Minute)
+	t2 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	if _, err := store.SaveMeal(ctx, Meal{
+		UserID:        100,
+		RecordedAt:    t1,
+		FinishedAt:    &f1,
+		Backdated:     false,
+		SatietyBefore: 3,
+		SatietyAfter:  8,
+	}); err != nil {
+		t.Fatalf("SaveMeal live: %v", err)
+	}
+	if _, err := store.SaveMeal(ctx, Meal{
+		UserID:        100,
+		RecordedAt:    t2,
+		FinishedAt:    nil,
+		Backdated:     true,
+		SatietyBefore: 4,
+		SatietyAfter:  7,
+	}); err != nil {
+		t.Fatalf("SaveMeal backdated: %v", err)
+	}
+
+	meals, err := store.ListMeals(ctx, 100, nil, nil)
+	if err != nil {
+		t.Fatalf("ListMeals: %v", err)
+	}
+	if len(meals) != 2 {
+		t.Fatalf("len(meals) = %d, want 2", len(meals))
+	}
+	if meals[0].FinishedAt == nil || !meals[0].FinishedAt.Equal(f1) || meals[0].Backdated {
+		t.Fatalf("unexpected live meal: %+v", meals[0])
+	}
+	if meals[1].FinishedAt != nil || !meals[1].Backdated {
+		t.Fatalf("unexpected backdated meal: %+v", meals[1])
+	}
+
+	latest, err := store.LatestMeal(ctx, 100)
+	if err != nil {
+		t.Fatalf("LatestMeal: %v", err)
+	}
+	if latest == nil || latest.FinishedAt != nil || !latest.Backdated {
+		t.Fatalf("unexpected latest meal: %+v", latest)
+	}
+}
+
+func TestPendingMealsLifecycleAndAtomicCompletion(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	// First pending meal for user 100.
+	p1, err := store.CreatePendingMeal(ctx, PendingMeal{
+		UserID:        100,
+		ChatID:        100,
+		Locale:        "ru",
+		StartedAt:     base,
+		SatietyBefore: 3,
+		RemindAt:      base.Add(20 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreatePendingMeal p1: %v", err)
+	}
+
+	// Second pending meal for user 100 silently supersedes p1 without deleting it.
+	p2, err := store.CreatePendingMeal(ctx, PendingMeal{
+		UserID:        100,
+		ChatID:        100,
+		Locale:        "ru",
+		StartedAt:     base.Add(5 * time.Minute),
+		SatietyBefore: 4,
+		RemindAt:      base.Add(25 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreatePendingMeal p2: %v", err)
+	}
+
+	got1, err := store.GetPendingMeal(ctx, 100, p1)
+	if err != nil || got1 == nil || got1.Status != PendingStatusSuperseded {
+		t.Fatalf("p1 after supersede = %+v, err=%v; want status=superseded", got1, err)
+	}
+	got2, err := store.GetPendingMeal(ctx, 100, p2)
+	if err != nil || got2 == nil || got2.Status != PendingStatusPending || got2.Locale != "ru" {
+		t.Fatalf("p2 = %+v, err=%v; want status=pending locale=ru", got2, err)
+	}
+
+	// Attempting to complete superseded p1 returns ErrPendingMealExpired.
+	if _, _, _, err := store.CompletePendingMeal(ctx, 100, p1, 7, base.Add(10*time.Minute), base.Add(-3*time.Hour)); !errors.Is(err, ErrPendingMealExpired) {
+		t.Fatalf("CompletePendingMeal(superseded) err = %v, want ErrPendingMealExpired", err)
+	}
+
+	// Due reminders check: before remind_at -> empty; at remind_at -> returns p2.
+	due, err := store.ListDuePendingMeals(ctx, base.Add(24*time.Minute))
+	if err != nil || len(due) != 0 {
+		t.Fatalf("ListDuePendingMeals before due = %+v, %v; want empty", due, err)
+	}
+	due, err = store.ListDuePendingMeals(ctx, base.Add(25*time.Minute))
+	if err != nil || len(due) != 1 || due[0].ID != p2 {
+		t.Fatalf("ListDuePendingMeals at due = %+v, %v; want [p2]", due, err)
+	}
+
+	// Mark reminded -> no longer returned by ListDuePendingMeals.
+	if err := store.MarkPendingMealReminded(ctx, p2, base.Add(25*time.Minute)); err != nil {
+		t.Fatalf("MarkPendingMealReminded: %v", err)
+	}
+	due, err = store.ListDuePendingMeals(ctx, base.Add(26*time.Minute))
+	if err != nil || len(due) != 0 {
+		t.Fatalf("ListDuePendingMeals after reminded = %+v, %v; want empty", due, err)
+	}
+
+	// Atomic completion of p2 inserts meal with recorded_at=started_at, finished_at=now, backdated=0.
+	finishTime := base.Add(27 * time.Minute)
+	mealID, startedAt, before, err := store.CompletePendingMeal(ctx, 100, p2, 8, finishTime, finishTime.Add(-3*time.Hour))
+	if err != nil {
+		t.Fatalf("CompletePendingMeal(p2): %v", err)
+	}
+	if mealID <= 0 || !startedAt.Equal(base.Add(5*time.Minute)) || before != 4 {
+		t.Fatalf("CompletePendingMeal returned (%d, %v, %d)", mealID, startedAt, before)
+	}
+
+	// Double-tap on p2 returns ErrPendingMealAlreadyCompleted and does not insert a duplicate meal.
+	if _, _, _, err := store.CompletePendingMeal(ctx, 100, p2, 9, finishTime.Add(time.Second), finishTime.Add(-3*time.Hour)); !errors.Is(err, ErrPendingMealAlreadyCompleted) {
+		t.Fatalf("second CompletePendingMeal(p2) err = %v, want ErrPendingMealAlreadyCompleted", err)
+	}
+
+	meals, err := store.ListMeals(ctx, 100, nil, nil)
+	if err != nil || len(meals) != 1 {
+		t.Fatalf("ListMeals after completion = %+v, %v; want 1 meal", meals, err)
+	}
+	if !meals[0].RecordedAt.Equal(base.Add(5*time.Minute)) || meals[0].FinishedAt == nil || !meals[0].FinishedAt.Equal(finishTime) || meals[0].Backdated {
+		t.Fatalf("unexpected completed meal row: %+v", meals[0])
+	}
+}
+
+func TestPendingMealsExpirationAndCancel(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	pExpire, err := store.CreatePendingMeal(ctx, PendingMeal{
+		UserID:        100,
+		ChatID:        100,
+		Locale:        "en",
+		StartedAt:     base,
+		SatietyBefore: 2,
+		RemindAt:      base.Add(20 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreatePendingMeal pExpire: %v", err)
+	}
+
+	pCancel, err := store.CreatePendingMeal(ctx, PendingMeal{
+		UserID:        200,
+		ChatID:        200,
+		Locale:        "en",
+		StartedAt:     base.Add(10 * time.Minute),
+		SatietyBefore: 3,
+		RemindAt:      base.Add(30 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreatePendingMeal pCancel: %v", err)
+	}
+
+	// Cancel pCancel -> transitions to superseded without deleting row.
+	if err := store.CancelPendingMeal(ctx, 200, pCancel); err != nil {
+		t.Fatalf("CancelPendingMeal: %v", err)
+	}
+	gotCancel, err := store.GetPendingMeal(ctx, 200, pCancel)
+	if err != nil || gotCancel == nil || gotCancel.Status != PendingStatusSuperseded {
+		t.Fatalf("pCancel after cancel = %+v, %v; want superseded", gotCancel, err)
+	}
+
+	// ExpirePendingMeals at base + 3h expires pExpire.
+	affected, err := store.ExpirePendingMeals(ctx, base)
+	if err != nil || affected != 1 {
+		t.Fatalf("ExpirePendingMeals = %d, %v; want 1, nil", affected, err)
+	}
+	gotExpire, err := store.GetPendingMeal(ctx, 100, pExpire)
+	if err != nil || gotExpire == nil || gotExpire.Status != PendingStatusExpired {
+		t.Fatalf("pExpire after expire = %+v, %v; want expired", gotExpire, err)
+	}
+
+	// Completing an expired row returns ErrPendingMealExpired.
+	if _, _, _, err := store.CompletePendingMeal(ctx, 100, pExpire, 7, base.Add(4*time.Hour), base.Add(time.Hour)); !errors.Is(err, ErrPendingMealExpired) {
+		t.Fatalf("CompletePendingMeal(expired) err = %v, want ErrPendingMealExpired", err)
+	}
+
+	// Completing a still-pending row past the 3-hour cutoff transitions it to expired on the spot.
+	pStale, err := store.CreatePendingMeal(ctx, PendingMeal{
+		UserID:        300,
+		ChatID:        300,
+		Locale:        "en",
+		StartedAt:     base,
+		SatietyBefore: 4,
+		RemindAt:      base.Add(20 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreatePendingMeal pStale: %v", err)
+	}
+	if _, _, _, err := store.CompletePendingMeal(ctx, 300, pStale, 8, base.Add(3*time.Hour), base); !errors.Is(err, ErrPendingMealExpired) {
+		t.Fatalf("CompletePendingMeal(stale) err = %v, want ErrPendingMealExpired", err)
+	}
+	gotStale, err := store.GetPendingMeal(ctx, 300, pStale)
+	if err != nil || gotStale == nil || gotStale.Status != PendingStatusExpired {
+		t.Fatalf("pStale after stale completion attempt = %+v, %v; want expired", gotStale, err)
+	}
+}
+
+func TestGetListUpdateDeleteMealsAndIsolation(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	finished := base.Add(25 * time.Minute)
+	target := 4
+
+	var ids []int64
+	for i := 0; i < 7; i++ {
+		meal := Meal{
+			UserID:        100,
+			RecordedAt:    base.Add(time.Duration(i) * time.Hour),
+			SatietyBefore: 2 + (i % 4),
+			SatietyAfter:  7 + (i % 3),
+		}
+		if i == 0 {
+			meal.FinishedAt = &finished
+			meal.Backdated = true
+			meal.NextSatietyTarget = &target
+		}
+		id, err := store.SaveMeal(ctx, meal)
+		if err != nil {
+			t.Fatalf("SaveMeal %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+	otherID, err := store.SaveMeal(ctx, Meal{
+		UserID:        200,
+		RecordedAt:    base.Add(10 * time.Hour),
+		SatietyBefore: 3,
+		SatietyAfter:  8,
+	})
+	if err != nil {
+		t.Fatalf("SaveMeal user 200: %v", err)
+	}
+
+	// ListRecentMeals: newest first, paginated.
+	page1, total, err := store.ListRecentMeals(ctx, 100, 5, 0)
+	if err != nil {
+		t.Fatalf("ListRecentMeals page 1: %v", err)
+	}
+	if total != 7 || len(page1) != 5 {
+		t.Fatalf("page1 len=%d total=%d; want 5, 7", len(page1), total)
+	}
+	if page1[0].ID != ids[6] || page1[4].ID != ids[2] {
+		t.Fatalf("page1 order mismatch: got first=%d last=%d, want %d..%d", page1[0].ID, page1[4].ID, ids[6], ids[2])
+	}
+
+	page2, total, err := store.ListRecentMeals(ctx, 100, 5, 5)
+	if err != nil {
+		t.Fatalf("ListRecentMeals page 2: %v", err)
+	}
+	if total != 7 || len(page2) != 2 {
+		t.Fatalf("page2 len=%d total=%d; want 2, 7", len(page2), total)
+	}
+	if page2[0].ID != ids[1] || page2[1].ID != ids[0] {
+		t.Fatalf("page2 order mismatch: got %+v", page2)
+	}
+
+	// Out-of-bounds offset returns empty slice with accurate total.
+	page3, total, err := store.ListRecentMeals(ctx, 100, 5, 10)
+	if err != nil || total != 7 || len(page3) != 0 {
+		t.Fatalf("page3 = len=%d total=%d err=%v; want 0, 7, nil", len(page3), total, err)
+	}
+
+	// GetMeal respects user isolation.
+	got, err := store.GetMeal(ctx, 100, ids[0])
+	if err != nil || got == nil {
+		t.Fatalf("GetMeal own = %+v, %v", got, err)
+	}
+	if got.FinishedAt == nil || !got.FinishedAt.Equal(finished) || !got.Backdated || got.NextSatietyTarget == nil || *got.NextSatietyTarget != target {
+		t.Fatalf("GetMeal metadata mismatch: %+v", got)
+	}
+	crossGet, err := store.GetMeal(ctx, 100, otherID)
+	if err != nil || crossGet != nil {
+		t.Fatalf("GetMeal cross-user = %+v, %v; want nil, nil", crossGet, err)
+	}
+
+	// UpdateMeal modifies recorded_at, satiety_before, satiety_after and preserves other metadata.
+	newTime := base.Add(45 * time.Minute)
+	if err := store.UpdateMeal(ctx, Meal{
+		ID:            ids[0],
+		UserID:        100,
+		RecordedAt:    newTime,
+		SatietyBefore: 5,
+		SatietyAfter:  9,
+	}); err != nil {
+		t.Fatalf("UpdateMeal: %v", err)
+	}
+	updated, err := store.GetMeal(ctx, 100, ids[0])
+	if err != nil || updated == nil {
+		t.Fatalf("GetMeal after update = %+v, %v", updated, err)
+	}
+	if !updated.RecordedAt.Equal(newTime) || updated.SatietyBefore != 5 || updated.SatietyAfter != 9 {
+		t.Fatalf("updated fields mismatch: %+v", updated)
+	}
+	if updated.FinishedAt == nil || !updated.FinishedAt.Equal(finished) || !updated.Backdated || updated.NextSatietyTarget == nil || *updated.NextSatietyTarget != target {
+		t.Fatalf("UpdateMeal did not preserve metadata: %+v", updated)
+	}
+
+	// Cross-user update and invalid satiety are rejected.
+	if err := store.UpdateMeal(ctx, Meal{
+		ID:            otherID,
+		UserID:        100,
+		RecordedAt:    newTime,
+		SatietyBefore: 5,
+		SatietyAfter:  8,
+	}); !errors.Is(err, ErrMealNotFound) {
+		t.Fatalf("cross-user UpdateMeal err = %v, want ErrMealNotFound", err)
+	}
+	if err := store.UpdateMeal(ctx, Meal{
+		ID:            ids[0],
+		UserID:        100,
+		RecordedAt:    newTime,
+		SatietyBefore: 0,
+		SatietyAfter:  8,
+	}); err == nil {
+		t.Fatal("expected validation error for satiety_before=0")
+	}
+
+	// Cross-user delete returns ErrMealNotFound and keeps user 200's meal intact.
+	if err := store.DeleteMeal(ctx, 100, otherID); !errors.Is(err, ErrMealNotFound) {
+		t.Fatalf("cross-user DeleteMeal err = %v, want ErrMealNotFound", err)
+	}
+	otherStillThere, err := store.GetMeal(ctx, 200, otherID)
+	if err != nil || otherStillThere == nil {
+		t.Fatalf("user 200 meal should still exist: %+v, %v", otherStillThere, err)
+	}
+
+	// Owning user delete succeeds and second delete returns ErrMealNotFound.
+	if err := store.DeleteMeal(ctx, 100, ids[6]); err != nil {
+		t.Fatalf("DeleteMeal own: %v", err)
+	}
+	if err := store.DeleteMeal(ctx, 100, ids[6]); !errors.Is(err, ErrMealNotFound) {
+		t.Fatalf("DeleteMeal duplicate err = %v, want ErrMealNotFound", err)
+	}
+	deleted, err := store.GetMeal(ctx, 100, ids[6])
+	if err != nil || deleted != nil {
+		t.Fatalf("GetMeal after delete = %+v, %v; want nil, nil", deleted, err)
+	}
+	count, err := store.CountMeals(ctx, 100)
+	if err != nil || count != 6 {
+		t.Fatalf("CountMeals after delete = %d, %v; want 6, nil", count, err)
 	}
 }

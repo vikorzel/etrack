@@ -7,11 +7,18 @@ import (
 
 const savedKeyTTL = time.Hour
 
+type editTimeState struct {
+	mealID int64
+	page   int
+}
+
 func (h *Handler) setAwaitingRange(userID int64, waiting bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if waiting {
 		delete(h.awaitingWeight, userID)
+		delete(h.awaitingBackdateTime, userID)
+		delete(h.awaitingEditTime, userID)
 		h.awaitingRange[userID] = true
 	} else {
 		delete(h.awaitingRange, userID)
@@ -29,6 +36,8 @@ func (h *Handler) setAwaitingWeight(userID int64, waiting bool) {
 	defer h.mu.Unlock()
 	if waiting {
 		delete(h.awaitingRange, userID)
+		delete(h.awaitingBackdateTime, userID)
+		delete(h.awaitingEditTime, userID)
 		h.awaitingWeight[userID] = true
 	} else {
 		delete(h.awaitingWeight, userID)
@@ -41,11 +50,54 @@ func (h *Handler) isAwaitingWeight(userID int64) bool {
 	return h.awaitingWeight[userID]
 }
 
+func (h *Handler) setAwaitingBackdateTime(userID int64, waiting bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if waiting {
+		delete(h.awaitingRange, userID)
+		delete(h.awaitingWeight, userID)
+		delete(h.awaitingEditTime, userID)
+		h.awaitingBackdateTime[userID] = true
+	} else {
+		delete(h.awaitingBackdateTime, userID)
+	}
+}
+
+func (h *Handler) isAwaitingBackdateTime(userID int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.awaitingBackdateTime[userID]
+}
+
+func (h *Handler) setAwaitingEditTime(userID, mealID int64, page int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.awaitingRange, userID)
+	delete(h.awaitingWeight, userID)
+	delete(h.awaitingBackdateTime, userID)
+	h.awaitingEditTime[userID] = editTimeState{mealID: mealID, page: page}
+}
+
+func (h *Handler) getAwaitingEditTime(userID int64) (editTimeState, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st, ok := h.awaitingEditTime[userID]
+	return st, ok
+}
+
+func (h *Handler) clearAwaitingEditTime(userID int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.awaitingEditTime, userID)
+}
+
 func (h *Handler) clearPendingInput(userID int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.awaitingRange, userID)
 	delete(h.awaitingWeight, userID)
+	delete(h.awaitingBackdateTime, userID)
+	delete(h.awaitingEditTime, userID)
 }
 
 // claimSaveKey records chatID:messageID once to avoid duplicate saves on rapid double-taps.

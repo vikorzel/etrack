@@ -25,13 +25,14 @@ type sentDoc struct {
 }
 
 type mockSender struct {
-	sentMessages []tgbot.SendMessageParams
-	editedMsgs   []tgbot.EditMessageTextParams
-	callbacks    []tgbot.AnswerCallbackQueryParams
-	documents    []sentDoc
-	deletedMsgs  []tgbot.DeleteMessageParams
-	deleteErr    error
-	nextMsgID    int
+	sentMessages     []tgbot.SendMessageParams
+	sentRichMessages []tgbot.SendRichMessageParams
+	editedMsgs       []tgbot.EditMessageTextParams
+	callbacks        []tgbot.AnswerCallbackQueryParams
+	documents        []sentDoc
+	deletedMsgs      []tgbot.DeleteMessageParams
+	deleteErr        error
+	nextMsgID        int
 }
 
 func (m *mockSender) SendMessage(_ context.Context, params *tgbot.SendMessageParams) (*models.Message, error) {
@@ -41,6 +42,16 @@ func (m *mockSender) SendMessage(_ context.Context, params *tgbot.SendMessagePar
 		ID:   m.nextMsgID,
 		Chat: models.Chat{ID: params.ChatID.(int64)},
 		Text: params.Text,
+	}, nil
+}
+
+func (m *mockSender) SendRichMessage(_ context.Context, params *tgbot.SendRichMessageParams) (*models.Message, error) {
+	m.nextMsgID++
+	m.sentRichMessages = append(m.sentRichMessages, *params)
+	return &models.Message{
+		ID:   m.nextMsgID,
+		Chat: models.Chat{ID: params.ChatID.(int64)},
+		Text: params.RichMessage.Markdown,
 	}, nil
 }
 
@@ -152,11 +163,13 @@ func TestStartShowsMainKeyboard(t *testing.T) {
 	if !ok {
 		t.Fatalf("ReplyMarkup type = %T, want *models.ReplyKeyboardMarkup", sender.sentMessages[0].ReplyMarkup)
 	}
-	if len(kb.Keyboard) != 1 || len(kb.Keyboard[0]) != 2 {
+	if len(kb.Keyboard) != 2 || len(kb.Keyboard[0]) != 1 || len(kb.Keyboard[1]) != 2 {
 		t.Fatalf("unexpected keyboard shape: %+v", kb.Keyboard)
 	}
-	if kb.Keyboard[0][0].Text != enMessages.btnRecordMeal || kb.Keyboard[0][1].Text != enMessages.btnExportCSV {
-		t.Fatalf("unexpected keyboard labels: %+v", kb.Keyboard[0])
+	if kb.Keyboard[0][0].Text != enMessages.btnRecordMeal ||
+		kb.Keyboard[1][0].Text != enMessages.btnHistory ||
+		kb.Keyboard[1][1].Text != enMessages.btnExportCSV {
+		t.Fatalf("unexpected keyboard labels: %+v", kb.Keyboard)
 	}
 }
 
@@ -342,8 +355,11 @@ func TestLocalizationRussianFlow(t *testing.T) {
 		t.Fatalf("ru welcome = %q, want %q", sender.sentMessages[0].Text, ruMessages.welcomeText)
 	}
 	kb := sender.sentMessages[0].ReplyMarkup.(*models.ReplyKeyboardMarkup)
-	if kb.Keyboard[0][0].Text != ruMessages.btnRecordMeal || kb.Keyboard[0][1].Text != ruMessages.btnExportCSV {
-		t.Fatalf("unexpected ru keyboard: %+v", kb.Keyboard[0])
+	if len(kb.Keyboard) != 2 || len(kb.Keyboard[0]) != 1 || len(kb.Keyboard[1]) != 2 ||
+		kb.Keyboard[0][0].Text != ruMessages.btnRecordMeal ||
+		kb.Keyboard[1][0].Text != ruMessages.btnHistory ||
+		kb.Keyboard[1][1].Text != ruMessages.btnExportCSV {
+		t.Fatalf("unexpected ru keyboard: %+v", kb.Keyboard)
 	}
 
 	// Meal recording in ru
@@ -436,7 +452,11 @@ func TestWeighInLocalizationMessagesPopulated(t *testing.T) {
 		msgs := messagesFor(loc)
 		if msgs.btnWeighIn == "" || msgs.weightPrompt == "" || msgs.weightInvalid == "" ||
 			msgs.weightSaveError == "" || msgs.weightCancelledText == "" ||
-			msgs.weightSavedConfirmation("24.11.2026 12:30", "72.5") == "" {
+			msgs.weightSavedConfirmation("24.11.2026 12:30", "72.5") == "" ||
+			msgs.weightReportHeader == "" || msgs.weightPeriodPrevious == "" ||
+			msgs.weightPeriod1Week == "" || msgs.weightPeriod1Month == "" ||
+			msgs.weightPeriod3Months == "" || msgs.weightPeriodAllTime == "" ||
+			msgs.weightReportLine("Previous", "20.11.2026", "-0.5", "73") == "" {
 			t.Fatalf("locale %q has empty weigh-in message field", loc)
 		}
 	}
@@ -684,11 +704,14 @@ func TestWeighInLocalizationRussian(t *testing.T) {
 		t.Fatalf("expected Russian weightInvalid, got %q", sender.sentMessages[len(sender.sentMessages)-1].Text)
 	}
 
-	// Valid weight in Russian.
+	// Valid weight in Russian (includes satiety stats table, so sent as Rich Message).
 	h.HandleUpdate(ctx, sender, msgUpdateLang(60, 60, "ru", "68,4"))
-	lastMsg := sender.sentMessages[len(sender.sentMessages)-1]
-	if !strings.Contains(lastMsg.Text, "Вес записан") || !strings.Contains(lastMsg.Text, "68.4 кг") {
-		t.Fatalf("expected Russian weight confirmation, got %q", lastMsg.Text)
+	if len(sender.sentRichMessages) == 0 {
+		t.Fatal("expected Russian weight confirmation via SendRichMessage")
+	}
+	lastRich := sender.sentRichMessages[len(sender.sentRichMessages)-1].RichMessage.Markdown
+	if !strings.Contains(lastRich, "Вес записан") || !strings.Contains(lastRich, "68.4 кг") {
+		t.Fatalf("expected Russian weight confirmation, got %q", lastRich)
 	}
 
 	// Cancel in Russian.
@@ -1018,5 +1041,941 @@ func TestNextMealTargetLocalizationRussian(t *testing.T) {
 	m22Edit := sender.editedMsgs[len(sender.editedMsgs)-1].Text
 	if !strings.Contains(m22Edit, ruMessages.nextTargetComparison(5, 3)) {
 		t.Fatalf("ru comparison missing:\n%s", m22Edit)
+	}
+}
+
+type listWeightsErrStore struct {
+	MealStore
+}
+
+func (s listWeightsErrStore) ListWeights(context.Context, int64, *time.Time, *time.Time) ([]storage.Weight, error) {
+	return nil, errors.New("list weights failed")
+}
+
+func TestWeightReportAfterWeighInAllPeriods(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC) // 12:00 UTC+2
+	h, store, sender := newTestHandlerWithInterval(t, now, 1)
+	ctx := context.Background()
+
+	seed := []storage.Weight{
+		// All-time earliest (~6 months ago)
+		{UserID: 70, RecordedAt: time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC), WeightKg: 80.0},
+		// 3 months ago (Sep 11 -> Sep 10 is 1d away, within ±14d)
+		{UserID: 70, RecordedAt: time.Date(2026, 9, 10, 9, 0, 0, 0, time.UTC), WeightKg: 76.2},
+		// 1 month ago (Nov 11 -> Nov 12 is 1d away, within ±7d)
+		{UserID: 70, RecordedAt: time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC), WeightKg: 73.8},
+		// 1 week ago (Dec 4 -> Dec 5 is 1d away, within ±3d)
+		{UserID: 70, RecordedAt: time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC), WeightKg: 72.1},
+		// Previous (3 days ago, Dec 8)
+		{UserID: 70, RecordedAt: time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC), WeightKg: 72.0},
+		// Another user's weight must not leak into user 70's report.
+		{UserID: 71, RecordedAt: time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC), WeightKg: 55.0},
+	}
+	for _, w := range seed {
+		if _, err := store.SaveWeight(ctx, w); err != nil {
+			t.Fatalf("SaveWeight seed: %v", err)
+		}
+	}
+
+	h.HandleUpdate(ctx, sender, cbUpdate("wr-1", 70, 70, 701, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(70, 70, "72.0"))
+
+	got := sender.sentMessages[len(sender.sentMessages)-1].Text
+	wantLines := []string{
+		"✅ Weight recorded (11.12.2026 12:00): 72 kg",
+		"📈 Weight change:",
+		"• Previous (08.12.2026): 0 kg (from 72 kg)",
+		"• 1 week (05.12.2026): -0.1 kg (from 72.1 kg)",
+		"• 1 month (12.11.2026): -1.8 kg (from 73.8 kg)",
+		"• 3 months (10.09.2026): -4.2 kg (from 76.2 kg)",
+		"• All time (01.06.2026): -8 kg (from 80 kg)",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(got, want) {
+			t.Errorf("report missing %q\nfull message:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "55") {
+		t.Errorf("report leaked another user's weight:\n%s", got)
+	}
+}
+
+func TestWeightReportFirstAndPartialHistoryAndPositiveDelta(t *testing.T) {
+	base := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	now := base
+	h, _, sender := newTestHandlerWithInterval(t, now, 1)
+	h.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	// 1st weigh-in: no report section.
+	h.HandleUpdate(ctx, sender, cbUpdate("wp-1", 72, 72, 721, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(72, 72, "70.0"))
+	msg1 := sender.sentMessages[len(sender.sentMessages)-1].Text
+	if strings.Contains(msg1, enMessages.weightReportHeader) {
+		t.Fatalf("first weigh-in should not include report:\n%s", msg1)
+	}
+
+	// 2nd weigh-in (10 days later): Previous only (10d is outside 7d±3d? Wait: 10-7=3d, exact boundary -> includes 1 week; omits 1m, 3m, and All time since only 1 prior).
+	now = base.AddDate(0, 0, 12) // 12 days later: outside 1 week tolerance (±3d), so only Previous.
+	h.HandleUpdate(ctx, sender, cbUpdate("wp-2", 72, 72, 722, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(72, 72, "70.5"))
+	msg2 := sender.sentMessages[len(sender.sentMessages)-1].Text
+	if !strings.Contains(msg2, "• Previous (25.11.2026): +0.5 kg (from 70 kg)") {
+		t.Fatalf("2nd weigh-in missing positive Previous delta:\n%s", msg2)
+	}
+	for _, absent := range []string{enMessages.weightPeriod1Week, enMessages.weightPeriod1Month, enMessages.weightPeriod3Months, enMessages.weightPeriodAllTime} {
+		if strings.Contains(msg2, absent) {
+			t.Errorf("2nd weigh-in should omit %q:\n%s", absent, msg2)
+		}
+	}
+
+	// 3rd weigh-in (7 days after 2nd): shows Previous, 1 week, and All time; omits 1 month and 3 months.
+	now = now.AddDate(0, 0, 7)
+	h.HandleUpdate(ctx, sender, cbUpdate("wp-3", 72, 72, 723, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(72, 72, "71.25"))
+	msg3 := sender.sentMessages[len(sender.sentMessages)-1].Text
+	for _, want := range []string{
+		"• Previous (07.12.2026): +0.75 kg (from 70.5 kg)",
+		"• 1 week (07.12.2026): +0.75 kg (from 70.5 kg)",
+		"• All time (25.11.2026): +1.25 kg (from 70 kg)",
+	} {
+		if !strings.Contains(msg3, want) {
+			t.Errorf("3rd weigh-in missing %q:\n%s", want, msg3)
+		}
+	}
+	for _, absent := range []string{enMessages.weightPeriod1Month, enMessages.weightPeriod3Months} {
+		if strings.Contains(msg3, absent) {
+			t.Errorf("3rd weigh-in should omit %q:\n%s", absent, msg3)
+		}
+	}
+}
+
+func TestWeightReportLocalizationRussian(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandlerWithInterval(t, now, 1)
+	ctx := context.Background()
+
+	for _, w := range []storage.Weight{
+		{UserID: 73, RecordedAt: time.Date(2026, 9, 11, 10, 0, 0, 0, time.UTC), WeightKg: 75.0},
+		{UserID: 73, RecordedAt: time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC), WeightKg: 73.5},
+		{UserID: 73, RecordedAt: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC), WeightKg: 72.5},
+	} {
+		if _, err := store.SaveWeight(ctx, w); err != nil {
+			t.Fatalf("SaveWeight: %v", err)
+		}
+	}
+
+	h.HandleUpdate(ctx, sender, cbUpdateLang("wru-1", 73, 73, "ru", 731, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdateLang(73, 73, "ru", "72,0"))
+
+	got := sender.sentMessages[len(sender.sentMessages)-1].Text
+	for _, want := range []string{
+		"✅ Вес записан (11.12.2026 12:00): 72 кг",
+		"📈 Изменение веса:",
+		"• С прошлого (04.12.2026): -0.5 кг (было 72.5 кг)",
+		"• За неделю (04.12.2026): -0.5 кг (было 72.5 кг)",
+		"• За месяц (11.11.2026): -1.5 кг (было 73.5 кг)",
+		"• За 3 месяца (11.09.2026): -3 кг (было 75 кг)",
+		"• За всё время (11.09.2026): -3 кг (было 75 кг)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("ru report missing %q\nfull message:\n%s", want, got)
+		}
+	}
+}
+
+func TestWeightReportListErrorFallback(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	_, baseStore, sender := newTestHandlerWithInterval(t, now, 1)
+	loc := time.FixedZone("UTC+2", 2*3600)
+	h := NewHandler(listWeightsErrStore{MealStore: baseStore}, loc, 1)
+	h.now = func() time.Time { return now }
+
+	ctx := context.Background()
+	h.HandleUpdate(ctx, sender, cbUpdate("werr-1", 74, 74, 741, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(74, 74, "72.5"))
+
+	got := sender.sentMessages[len(sender.sentMessages)-1].Text
+	want := enMessages.weightSavedConfirmation("11.12.2026 12:00", "72.5")
+	if got != want {
+		t.Fatalf("fallback confirmation = %q, want %q", got, want)
+	}
+}
+
+type listMealsErrStore struct {
+	MealStore
+}
+
+func (listMealsErrStore) ListMeals(context.Context, int64, *time.Time, *time.Time) ([]storage.Meal, error) {
+	return nil, errors.New("simulated meals db error")
+}
+
+func TestStatsCommandENAndRUAndIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	meals := []storage.Meal{
+		// User 80: current week avg before=4.0, after=8.0
+		{UserID: 80, RecordedAt: now.AddDate(0, 0, -1), SatietyBefore: 3, SatietyAfter: 7},
+		{UserID: 80, RecordedAt: now.AddDate(0, 0, -3), SatietyBefore: 5, SatietyAfter: 9},
+		// User 80: prior week avg before=3.0, after=7.0
+		{UserID: 80, RecordedAt: now.AddDate(0, 0, -9), SatietyBefore: 3, SatietyAfter: 7},
+		// User 80: earlier in month; 30d avg before=(3+5+3+1)/4=3.0, after=(7+9+7+5)/4=7.0
+		{UserID: 80, RecordedAt: now.AddDate(0, 0, -20), SatietyBefore: 1, SatietyAfter: 5},
+		// Another user's meals that must not pollute User 80
+		{UserID: 81, RecordedAt: now.AddDate(0, 0, -1), SatietyBefore: 10, SatietyAfter: 10},
+	}
+	for _, m := range meals {
+		if _, err := store.SaveMeal(ctx, m); err != nil {
+			t.Fatalf("SaveMeal: %v", err)
+		}
+	}
+
+	// English
+	h.HandleUpdate(ctx, sender, msgUpdateLang(80, 80, "en", "/stats"))
+	if len(sender.sentRichMessages) == 0 {
+		t.Fatal("expected /stats response via SendRichMessage")
+	}
+	msgEN := sender.sentRichMessages[len(sender.sentRichMessages)-1]
+	wantEN := strings.Join([]string{
+		"📊 **Satiety stats**",
+		"",
+		"| Period | Meals | Before (med.) | After (med.) |",
+		"| --- | ---: | ---: | ---: |",
+		"| Last 7 days | 2 | 4 (4) | 8 (8) |",
+		"| Prev. week | 1 | 3 (3) | 7 (7) |",
+		"| Last 30 days | 4 | 3 (3) | 7 (7) |",
+	}, "\n")
+	if msgEN.RichMessage.Markdown != wantEN {
+		t.Fatalf("EN /stats mismatch:\ngot:\n%s\n\nwant:\n%s", msgEN.RichMessage.Markdown, wantEN)
+	}
+	if _, ok := msgEN.ReplyMarkup.(*models.ReplyKeyboardMarkup); !ok {
+		t.Fatalf("expected main menu ReplyKeyboardMarkup on /stats response, got %T", msgEN.ReplyMarkup)
+	}
+
+	// Russian
+	h.HandleUpdate(ctx, sender, msgUpdateLang(80, 80, "ru", "/stats"))
+	msgRU := sender.sentRichMessages[len(sender.sentRichMessages)-1]
+	wantRU := strings.Join([]string{
+		"📊 **Статистика сытости**",
+		"",
+		"| Период | Приёмов | До еды (мед.) | После еды (мед.) |",
+		"| --- | ---: | ---: | ---: |",
+		"| За 7 дней | 2 | 4 (4) | 8 (8) |",
+		"| Прошлая нед. | 1 | 3 (3) | 7 (7) |",
+		"| За 30 дней | 4 | 3 (3) | 7 (7) |",
+	}, "\n")
+	if msgRU.RichMessage.Markdown != wantRU {
+		t.Fatalf("RU /stats mismatch:\ngot:\n%s\n\nwant:\n%s", msgRU.RichMessage.Markdown, wantRU)
+	}
+}
+
+func TestStatsCommandClearsPendingInput(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, _, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	// Enter weight-input mode, then send /stats
+	h.HandleUpdate(ctx, sender, cbUpdate("st-w1", 82, 82, 821, "weight:start"))
+	if !h.isAwaitingWeight(82) {
+		t.Fatal("expected user 82 to be awaiting weight")
+	}
+	h.HandleUpdate(ctx, sender, msgUpdate(82, 82, "/stats"))
+	if h.isAwaitingWeight(82) {
+		t.Fatal("expected /stats to clear awaiting weight state")
+	}
+
+	// Enter custom export range mode, then send /stats
+	h.HandleUpdate(ctx, sender, cbUpdate("st-e1", 82, 82, 822, "export:custom"))
+	if !h.isAwaitingRange(82) {
+		t.Fatal("expected user 82 to be awaiting range")
+	}
+	h.HandleUpdate(ctx, sender, msgUpdate(82, 82, "/stats"))
+	if h.isAwaitingRange(82) {
+		t.Fatal("expected /stats to clear awaiting range state")
+	}
+}
+
+func TestStatsCommandEmptyState(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, _, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(83, 83, "en", "/stats"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != enMessages.statsEmpty {
+		t.Fatalf("EN empty /stats = %q, want %q", got, enMessages.statsEmpty)
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(83, 83, "ru", "/stats"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != ruMessages.statsEmpty {
+		t.Fatalf("RU empty /stats = %q, want %q", got, ruMessages.statsEmpty)
+	}
+}
+
+func TestStatsCommandStoreError(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	_, baseStore, sender := newTestHandler(t, now)
+	loc := time.FixedZone("UTC+2", 2*3600)
+	h := NewHandler(listMealsErrStore{MealStore: baseStore}, loc, 1)
+	h.now = func() time.Time { return now }
+
+	ctx := context.Background()
+	h.HandleUpdate(ctx, sender, msgUpdateLang(84, 84, "en", "/stats"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != enMessages.statsDBError {
+		t.Fatalf("EN error /stats = %q, want %q", got, enMessages.statsDBError)
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(84, 84, "ru", "/stats"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != ruMessages.statsDBError {
+		t.Fatalf("RU error /stats = %q, want %q", got, ruMessages.statsDBError)
+	}
+}
+
+func TestWeightReportIncludesSatietyStatsENAndRU(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandlerWithInterval(t, now, 1)
+	ctx := context.Background()
+
+	// Seed prior weight and meals for user 85.
+	if _, err := store.SaveWeight(ctx, storage.Weight{
+		UserID:     85,
+		RecordedAt: now.AddDate(0, 0, -7),
+		WeightKg:   73.0,
+	}); err != nil {
+		t.Fatalf("SaveWeight: %v", err)
+	}
+	for _, m := range []storage.Meal{
+		{UserID: 85, RecordedAt: now.AddDate(0, 0, -2), SatietyBefore: 4, SatietyAfter: 8},
+		{UserID: 85, RecordedAt: now.AddDate(0, 0, -10), SatietyBefore: 3, SatietyAfter: 7},
+	} {
+		if _, err := store.SaveMeal(ctx, m); err != nil {
+			t.Fatalf("SaveMeal: %v", err)
+		}
+	}
+
+	// English weigh-in: includes weight confirmation, weight change report, and satiety stats table via Rich Message.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("ws-en", 85, 85, "en", 851, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdateLang(85, 85, "en", "72.5"))
+	if len(sender.sentRichMessages) == 0 {
+		t.Fatal("expected EN weigh-in with satiety stats via SendRichMessage")
+	}
+	gotEN := sender.sentRichMessages[len(sender.sentRichMessages)-1].RichMessage.Markdown
+	for _, want := range []string{
+		"✅ Weight recorded (11.12.2026 12:00): 72.5 kg",
+		"📈 Weight change:",
+		"📊 **Satiety stats**",
+		"| Period | Meals | Before (med.) | After (med.) |",
+		"| Last 7 days | 1 | 4 (4) | 8 (8) |",
+		"| Prev. week | 1 | 3 (3) | 7 (7) |",
+		"| Last 30 days | 2 | 3.5 (3.5) | 7.5 (7.5) |",
+	} {
+		if !strings.Contains(gotEN, want) {
+			t.Errorf("EN weigh-in missing %q\nfull message:\n%s", want, gotEN)
+		}
+	}
+
+	// Russian weigh-in: localized weight and satiety stats table via Rich Message.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("ws-ru", 85, 85, "ru", 852, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdateLang(85, 85, "ru", "72,4"))
+	gotRU := sender.sentRichMessages[len(sender.sentRichMessages)-1].RichMessage.Markdown
+	for _, want := range []string{
+		"✅ Вес записан (11.12.2026 12:00): 72.4 кг",
+		"📈 Изменение веса:",
+		"📊 **Статистика сытости**",
+		"| Период | Приёмов | До еды (мед.) | После еды (мед.) |",
+		"| За 7 дней | 1 | 4 (4) | 8 (8) |",
+		"| Прошлая нед. | 1 | 3 (3) | 7 (7) |",
+		"| За 30 дней | 2 | 3.5 (3.5) | 7.5 (7.5) |",
+	} {
+		if !strings.Contains(gotRU, want) {
+			t.Errorf("RU weigh-in missing %q\nfull message:\n%s", want, gotRU)
+		}
+	}
+}
+
+func TestWeightReportFirstWeighInIncludesSatietyStats(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandlerWithInterval(t, now, 1)
+	ctx := context.Background()
+
+	if _, err := store.SaveMeal(ctx, storage.Meal{
+		UserID:        86,
+		RecordedAt:    now.AddDate(0, 0, -1),
+		SatietyBefore: 3,
+		SatietyAfter:  7,
+	}); err != nil {
+		t.Fatalf("SaveMeal: %v", err)
+	}
+
+	h.HandleUpdate(ctx, sender, cbUpdate("ws-first", 86, 86, 861, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(86, 86, "70.0"))
+
+	if len(sender.sentRichMessages) == 0 {
+		t.Fatal("expected first weigh-in with satiety stats via SendRichMessage")
+	}
+	got := sender.sentRichMessages[len(sender.sentRichMessages)-1].RichMessage.Markdown
+	if strings.Contains(got, enMessages.weightReportHeader) {
+		t.Errorf("first weigh-in should not include weight change header:\n%s", got)
+	}
+	for _, want := range []string{
+		"✅ Weight recorded (11.12.2026 12:00): 70 kg",
+		"📊 **Satiety stats**",
+		"| Period | Meals | Before (med.) | After (med.) |",
+		"| Last 7 days | 1 | 3 (3) | 7 (7) |",
+		"| Last 30 days | 1 | 3 (3) | 7 (7) |",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("first weigh-in missing %q\nfull message:\n%s", want, got)
+		}
+	}
+}
+
+func TestWeightReportSatietyListErrorFallback(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	_, baseStore, sender := newTestHandlerWithInterval(t, now, 1)
+	loc := time.FixedZone("UTC+2", 2*3600)
+	h := NewHandler(listMealsErrStore{MealStore: baseStore}, loc, 1)
+	h.now = func() time.Time { return now }
+
+	ctx := context.Background()
+	h.HandleUpdate(ctx, sender, cbUpdate("ws-err", 87, 87, 871, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdate(87, 87, "71.5"))
+
+	got := sender.sentMessages[len(sender.sentMessages)-1].Text
+	want := enMessages.weightSavedConfirmation("11.12.2026 12:00", "71.5")
+	if got != want {
+		t.Fatalf("fallback confirmation = %q, want %q", got, want)
+	}
+
+	weights, err := baseStore.ListWeights(ctx, 87, nil, nil)
+	if err != nil {
+		t.Fatalf("ListWeights: %v", err)
+	}
+	if len(weights) != 1 || weights[0].WeightKg != 71.5 {
+		t.Fatalf("expected weight 71.5 to be saved despite meal query error, got %+v", weights)
+	}
+}
+
+func TestDelayedMealFlowEarlyAnswerSupersedeAndDedup(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "delayed_test.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	loc := time.FixedZone("UTC+2", 2*3600)
+	h := NewHandler(store, loc, config.DefaultWeighInInterval, WithAfterQuestionDelay(25*time.Minute))
+	currentTime := now
+	h.now = func() time.Time { return currentTime }
+	sender := &mockSender{nextMsgID: 100}
+	ctx := context.Background()
+
+	// 1. Open meal prompt and verify Backdate button is shown.
+	h.HandleUpdate(ctx, sender, msgUpdate(501, 501, enMessages.btnRecordMeal))
+	if len(sender.sentMessages) != 1 {
+		t.Fatalf("expected 1 sent message, got %d", len(sender.sentMessages))
+	}
+	kb, ok := sender.sentMessages[0].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if !ok {
+		t.Fatalf("expected InlineKeyboardMarkup, got %T", sender.sentMessages[0].ReplyMarkup)
+	}
+	foundBackdate := false
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if btn.CallbackData == "meal:backdate:menu" && btn.Text == enMessages.btnBackdate {
+				foundBackdate = true
+			}
+		}
+	}
+	if !foundBackdate {
+		t.Fatalf("expected backdate button in satietyBeforeKeyboard, got %+v", kb.InlineKeyboard)
+	}
+
+	// 2. Tap satiety before = 3 -> creates pending meal #1 and edits message to waiting state.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-b1", 501, 501, 101, "meal:before:3"))
+	if len(sender.editedMsgs) != 1 {
+		t.Fatalf("expected 1 edited message, got %d", len(sender.editedMsgs))
+	}
+	if !strings.Contains(sender.editedMsgs[0].Text, "25 minutes") {
+		t.Fatalf("waiting text = %q, expected 25 minutes", sender.editedMsgs[0].Text)
+	}
+
+	// 3. Tap satiety before = 4 -> silently supersedes pending meal #1 and creates #2.
+	currentTime = now.Add(2 * time.Minute)
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-b2", 501, 501, 102, "meal:before:4"))
+	p1, err := store.GetPendingMeal(ctx, 501, 1)
+	if err != nil || p1 == nil || p1.Status != storage.PendingStatusSuperseded {
+		t.Fatalf("pending #1 = %+v, err=%v; want superseded", p1, err)
+	}
+	p2, err := store.GetPendingMeal(ctx, 501, 2)
+	if err != nil || p2 == nil || p2.Status != storage.PendingStatusPending {
+		t.Fatalf("pending #2 = %+v, err=%v; want pending", p2, err)
+	}
+
+	// 4. Tap "Already ate, answer now" on #2 -> opens after scale.
+	currentTime = now.Add(12 * time.Minute)
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-now", 501, 501, 102, "meal:pending:now:2"))
+	lastEdit := sender.editedMsgs[len(sender.editedMsgs)-1]
+	if !strings.Contains(lastEdit.Text, "How do you feel now?") {
+		t.Fatalf("early answer prompt = %q", lastEdit.Text)
+	}
+
+	// 5. Complete #2 with satiety after = 8.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-after", 501, 501, 102, "meal:pending:after:2:8"))
+	meals, err := store.ListMeals(ctx, 501, nil, nil)
+	if err != nil || len(meals) != 1 {
+		t.Fatalf("ListMeals = %+v, %v; want 1 meal", meals, err)
+	}
+	if !meals[0].RecordedAt.Equal(now.Add(2*time.Minute)) || meals[0].FinishedAt == nil || !meals[0].FinishedAt.Equal(now.Add(12*time.Minute)) || meals[0].Backdated {
+		t.Fatalf("unexpected completed meal: %+v", meals[0])
+	}
+	if meals[0].SatietyBefore != 4 || meals[0].SatietyAfter != 8 {
+		t.Fatalf("unexpected satiety values: %+v", meals[0])
+	}
+
+	// 6. Double-tap #2 -> answers "Already saved", no duplicate meal.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-dup", 501, 501, 102, "meal:pending:after:2:9"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbAlreadySaved {
+		t.Fatalf("double-tap callback = %q, want %q", got, enMessages.cbAlreadySaved)
+	}
+	meals, _ = store.ListMeals(ctx, 501, nil, nil)
+	if len(meals) != 1 {
+		t.Fatalf("expected still 1 meal after double-tap, got %d", len(meals))
+	}
+
+	// 7. Tap superseded #1 -> answers "Entry expired", no meal inserted.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-old", 501, 501, 101, "meal:pending:after:1:7"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbMealExpired {
+		t.Fatalf("superseded callback = %q, want %q", got, enMessages.cbMealExpired)
+	}
+}
+
+func TestDelayedMealCancelPreventsReminder(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, now)
+	currentTime := now
+	h.now = func() time.Time { return currentTime }
+	ctx := context.Background()
+
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-b", 502, 502, 201, "meal:before:3"))
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-c", 502, 502, 201, "meal:pending:cancel:1"))
+
+	pm, err := store.GetPendingMeal(ctx, 502, 1)
+	if err != nil || pm == nil || pm.Status != storage.PendingStatusSuperseded {
+		t.Fatalf("cancelled pending meal = %+v, err=%v; want superseded", pm, err)
+	}
+
+	// Advance past remind_at: scheduler must not send any reminder.
+	currentTime = now.Add(25 * time.Minute)
+	h.ProcessPendingMeals(ctx, sender)
+	if len(sender.sentMessages) != 0 {
+		t.Fatalf("expected 0 reminders for cancelled meal, got %d", len(sender.sentMessages))
+	}
+}
+
+func TestPendingMealSchedulerReminderAndThreeHourExpiration(t *testing.T) {
+	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, base)
+	currentTime := base
+	h.now = func() time.Time { return currentTime }
+	ctx := context.Background()
+
+	// Russian user 601 and English user 602 start meals at base.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ru", 601, 601, "ru", 301, "meal:before:3"))
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-en", 602, 602, "en", 302, "meal:before:4"))
+
+	// At +19m: nothing due yet.
+	currentTime = base.Add(19 * time.Minute)
+	h.ProcessPendingMeals(ctx, sender)
+	if len(sender.sentMessages) != 0 {
+		t.Fatalf("expected 0 reminders at +19m, got %d", len(sender.sentMessages))
+	}
+
+	// At +20m: both users receive localized reminders.
+	currentTime = base.Add(20 * time.Minute)
+	h.ProcessPendingMeals(ctx, sender)
+	if len(sender.sentMessages) != 2 {
+		t.Fatalf("expected 2 reminders at +20m, got %d", len(sender.sentMessages))
+	}
+	if !strings.Contains(sender.sentMessages[0].Text, "Как ты сейчас?") {
+		t.Fatalf("expected Russian reminder for user 601, got %q", sender.sentMessages[0].Text)
+	}
+	if !strings.Contains(sender.sentMessages[1].Text, "How do you feel now?") {
+		t.Fatalf("expected English reminder for user 602, got %q", sender.sentMessages[1].Text)
+	}
+
+	// At +21m: no duplicate reminders.
+	currentTime = base.Add(21 * time.Minute)
+	h.ProcessPendingMeals(ctx, sender)
+	if len(sender.sentMessages) != 2 {
+		t.Fatalf("expected no duplicate reminders at +21m, got %d", len(sender.sentMessages))
+	}
+
+	// User 601 answers at +25m via reminder.
+	currentTime = base.Add(25 * time.Minute)
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ans-ru", 601, 601, "ru", 11, "meal:pending:after:1:8"))
+	meals601, err := store.ListMeals(ctx, 601, nil, nil)
+	if err != nil || len(meals601) != 1 {
+		t.Fatalf("user 601 meals = %+v, %v; want 1", meals601, err)
+	}
+	if !meals601[0].RecordedAt.Equal(base) || meals601[0].FinishedAt == nil || !meals601[0].FinishedAt.Equal(base.Add(25*time.Minute)) {
+		t.Fatalf("unexpected timestamps for user 601 meal: %+v", meals601[0])
+	}
+
+	// User 602 ignores reminder; at +3h scheduler expires user 602's pending meal.
+	currentTime = base.Add(3 * time.Hour)
+	h.ProcessPendingMeals(ctx, sender)
+	pm602, err := store.GetPendingMeal(ctx, 602, 2)
+	if err != nil || pm602 == nil || pm602.Status != storage.PendingStatusExpired {
+		t.Fatalf("user 602 pending meal at +3h = %+v, err=%v; want expired", pm602, err)
+	}
+
+	// User 602 taps leftover reminder message after expiration -> "Entry expired", no meal saved.
+	currentTime = base.Add(3*time.Hour + 5*time.Minute)
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-exp-en", 602, 602, "en", 12, "meal:pending:after:2:7"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbMealExpired {
+		t.Fatalf("expired reminder callback = %q, want %q", got, enMessages.cbMealExpired)
+	}
+	meals602, _ := store.ListMeals(ctx, 602, nil, nil)
+	if len(meals602) != 0 {
+		t.Fatalf("expected 0 meals for expired user 602, got %d", len(meals602))
+	}
+}
+
+func TestBackdatedMealFlowPresetAndCustomHHMM(t *testing.T) {
+	// 10:00 UTC == 12:00 UTC+2 (bot timezone).
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	// 1. Open backdate menu and choose 1h preset offset -> 11:00 local (09:00 UTC).
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-bd-menu", 701, 701, 401, "meal:backdate:menu"))
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-bd-60", 701, 701, 401, "meal:backdate:offset:60"))
+	wantPresetTS := now.Add(-60 * time.Minute).Unix()
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-bd-b", 701, 701, 401, fmt.Sprintf("meal:bd:before:%d:3", wantPresetTS)))
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-bd-a", 701, 701, 401, fmt.Sprintf("meal:bd:after:%d:3:7", wantPresetTS)))
+
+	meals, err := store.ListMeals(ctx, 701, nil, nil)
+	if err != nil || len(meals) != 1 {
+		t.Fatalf("ListMeals after preset backdate = %+v, %v; want 1", meals, err)
+	}
+	if !meals[0].RecordedAt.Equal(now.Add(-60*time.Minute)) || meals[0].FinishedAt != nil || !meals[0].Backdated {
+		t.Fatalf("unexpected preset backdated meal: %+v", meals[0])
+	}
+
+	// 2. Custom HH:MM flow in Russian: malformed and future times rejected, valid past time accepted.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-bd-custom", 702, 702, "ru", 402, "meal:backdate:custom"))
+	if !h.isAwaitingBackdateTime(702) {
+		t.Fatal("expected user 702 to be awaiting backdate time")
+	}
+
+	// Malformed input.
+	h.HandleUpdate(ctx, sender, msgUpdateLang(702, 702, "ru", "25:99"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != ruMessages.backdateTimeInvalid {
+		t.Fatalf("malformed time reply = %q, want %q", got, ruMessages.backdateTimeInvalid)
+	}
+	if !h.isAwaitingBackdateTime(702) {
+		t.Fatal("expected user 702 to remain awaiting backdate time after malformed input")
+	}
+
+	// Future time (local is 12:00, input 13:30).
+	h.HandleUpdate(ctx, sender, msgUpdateLang(702, 702, "ru", "13:30"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != ruMessages.backdateTimeFuture {
+		t.Fatalf("future time reply = %q, want %q", got, ruMessages.backdateTimeFuture)
+	}
+	if !h.isAwaitingBackdateTime(702) {
+		t.Fatal("expected user 702 to remain awaiting backdate time after future input")
+	}
+
+	// Valid past time (09:30 local -> 07:30 UTC).
+	h.HandleUpdate(ctx, sender, msgUpdateLang(702, 702, "ru", "09:30"))
+	if h.isAwaitingBackdateTime(702) {
+		t.Fatal("expected awaitingBackdateTime to be cleared after valid HH:MM")
+	}
+	wantCustomTime := time.Date(2026, 12, 11, 7, 30, 0, 0, time.UTC)
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-bd-b2", 702, 702, "ru", 403, fmt.Sprintf("meal:bd:before:%d:2", wantCustomTime.Unix())))
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-bd-a2", 702, 702, "ru", 403, fmt.Sprintf("meal:bd:after:%d:2:8", wantCustomTime.Unix())))
+
+	meals702, err := store.ListMeals(ctx, 702, nil, nil)
+	if err != nil || len(meals702) != 1 {
+		t.Fatalf("ListMeals user 702 = %+v, %v; want 1", meals702, err)
+	}
+	if !meals702[0].RecordedAt.Equal(wantCustomTime) || meals702[0].FinishedAt != nil || !meals702[0].Backdated {
+		t.Fatalf("unexpected custom backdated meal: %+v", meals702[0])
+	}
+	if !strings.Contains(sender.editedMsgs[len(sender.editedMsgs)-1].Text, "11.12.2026 09:30") {
+		t.Fatalf("expected confirmation with 09:30 local time, got %q", sender.editedMsgs[len(sender.editedMsgs)-1].Text)
+	}
+}
+
+func TestHistoryEmptyPaginationDetailAndStaleCallback(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	// Empty history returns empty-state message with main menu (no inline pagination).
+	h.HandleUpdate(ctx, sender, msgUpdate(801, 801, "/history"))
+	if len(sender.sentMessages) != 1 || sender.sentMessages[0].Text != enMessages.historyEmpty {
+		t.Fatalf("empty history reply = %+v", sender.sentMessages)
+	}
+
+	// Seed 7 meals for user 801 (oldest has next target and backdated=true).
+	base := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	target := 4
+	var ids []int64
+	for i := 0; i < 7; i++ {
+		m := storage.Meal{
+			UserID:        801,
+			RecordedAt:    base.Add(time.Duration(i) * time.Hour),
+			SatietyBefore: 2 + (i % 3),
+			SatietyAfter:  7 + (i % 3),
+		}
+		if i == 0 {
+			m.NextSatietyTarget = &target
+			m.Backdated = true
+		}
+		id, err := store.SaveMeal(ctx, m)
+		if err != nil {
+			t.Fatalf("SaveMeal %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+
+	// Open via localized History button (cross-locale Russian button with English user).
+	h.HandleUpdate(ctx, sender, msgUpdate(801, 801, ruMessages.btnHistory))
+	lastSent := sender.sentMessages[len(sender.sentMessages)-1]
+	if !strings.Contains(lastSent.Text, "page 1/2") || !strings.Contains(lastSent.Text, "total: 7") {
+		t.Fatalf("page 1 header = %q", lastSent.Text)
+	}
+	kb1, ok := lastSent.ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if !ok {
+		t.Fatalf("expected inline keyboard, got %T", lastSent.ReplyMarkup)
+	}
+	// 5 meal rows + 1 nav row (only Next) + 1 cancel row = 7 rows.
+	if len(kb1.InlineKeyboard) != 7 {
+		t.Fatalf("page 1 row count = %d, want 7", len(kb1.InlineKeyboard))
+	}
+	if kb1.InlineKeyboard[0][0].CallbackData != fmt.Sprintf("history:view:%d:0", ids[6]) {
+		t.Fatalf("newest meal callback = %q, want meal %d", kb1.InlineKeyboard[0][0].CallbackData, ids[6])
+	}
+	if len(kb1.InlineKeyboard[5]) != 1 || kb1.InlineKeyboard[5][0].CallbackData != "history:list:1" {
+		t.Fatalf("page 1 nav row = %+v, want only Next", kb1.InlineKeyboard[5])
+	}
+
+	// Navigate to page 2.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-h-p2", 801, 801, 12, "history:list:1"))
+	editP2 := sender.editedMsgs[len(sender.editedMsgs)-1]
+	if !strings.Contains(editP2.Text, "page 2/2") {
+		t.Fatalf("page 2 header = %q", editP2.Text)
+	}
+	kb2 := editP2.ReplyMarkup.(*models.InlineKeyboardMarkup)
+	// 2 meal rows + 1 nav row (only Prev) + 1 cancel row = 4 rows.
+	if len(kb2.InlineKeyboard) != 4 {
+		t.Fatalf("page 2 row count = %d, want 4", len(kb2.InlineKeyboard))
+	}
+	if len(kb2.InlineKeyboard[2]) != 1 || kb2.InlineKeyboard[2][0].CallbackData != "history:list:0" {
+		t.Fatalf("page 2 nav row = %+v, want only Prev", kb2.InlineKeyboard[2])
+	}
+
+	// Open detail view for oldest meal (has next target and backdated=true).
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-h-view", 801, 801, 12, fmt.Sprintf("history:view:%d:1", ids[0])))
+	detailEdit := sender.editedMsgs[len(sender.editedMsgs)-1]
+	for _, want := range []string{"10.12.2026 08:00", "Satiety before: 2/10", "Satiety after: 7/10", "Change: +5", "Next meal target: 4/10", "Backdated: yes"} {
+		if !strings.Contains(detailEdit.Text, want) {
+			t.Fatalf("detail text missing %q: %q", want, detailEdit.Text)
+		}
+	}
+
+	// Stale/missing meal callback answers with cbMealNotFound.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-h-stale", 801, 801, 12, "history:view:999999:0"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbMealNotFound {
+		t.Fatalf("stale callback answer = %q, want %q", got, enMessages.cbMealNotFound)
+	}
+
+	// Close history menu.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-h-close", 801, 801, 12, "history:close"))
+	if got := sender.editedMsgs[len(sender.editedMsgs)-1].Text; got != enMessages.historyClosed {
+		t.Fatalf("close history text = %q, want %q", got, enMessages.historyClosed)
+	}
+}
+
+func TestHistoryEditSatietyAndTime(t *testing.T) {
+	// Local time in UTC+2 is 2026-12-11 12:00.
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	// Meal recorded yesterday 2026-12-10 13:00 local (11:00 UTC).
+	origTime := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	mealID, err := store.SaveMeal(ctx, storage.Meal{
+		UserID:        802,
+		RecordedAt:    origTime,
+		SatietyBefore: 3,
+		SatietyAfter:  7,
+	})
+	if err != nil {
+		t.Fatalf("SaveMeal: %v", err)
+	}
+
+	// Open edit-before prompt, then tap Back -> unchanged.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-eb-1", 802, 802, 20, fmt.Sprintf("history:edit:before:%d:0", mealID)))
+	if !strings.Contains(sender.editedMsgs[len(sender.editedMsgs)-1].Text, "Current satiety BEFORE: 3/10") {
+		t.Fatalf("edit before prompt = %q", sender.editedMsgs[len(sender.editedMsgs)-1].Text)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-eb-back", 802, 802, 20, fmt.Sprintf("history:view:%d:0", mealID)))
+
+	// Update satiety_before to 2 -> delta becomes +5.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-sb", 802, 802, 20, fmt.Sprintf("history:set:before:%d:0:2", mealID)))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbSaved {
+		t.Fatalf("set before cb = %q, want %q", got, enMessages.cbSaved)
+	}
+	if txt := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(txt, "Satiety before: 2/10") || !strings.Contains(txt, "Change: +5") {
+		t.Fatalf("detail after set before = %q", txt)
+	}
+
+	// Update satiety_after to 9 -> delta becomes +7.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-ea", 802, 802, 20, fmt.Sprintf("history:edit:after:%d:0", mealID)))
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-sa", 802, 802, 20, fmt.Sprintf("history:set:after:%d:0:9", mealID)))
+	if txt := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(txt, "Satiety after: 9/10") || !strings.Contains(txt, "Change: +7") {
+		t.Fatalf("detail after set after = %q", txt)
+	}
+
+	// Start edit time -> malformed and future rejected, HH:MM preserves meal's 2026-12-10 date.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-et", 802, 802, 20, fmt.Sprintf("history:edit:time:%d:0", mealID)))
+	if _, ok := h.getAwaitingEditTime(802); !ok {
+		t.Fatal("expected awaitingEditTime to be set")
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdate(802, 802, "not-a-time"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != enMessages.editTimeInvalid {
+		t.Fatalf("malformed time reply = %q, want %q", got, enMessages.editTimeInvalid)
+	}
+	if _, ok := h.getAwaitingEditTime(802); !ok {
+		t.Fatal("expected awaitingEditTime to remain set after invalid input")
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdate(802, 802, "11.12.2026 13:00"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != enMessages.editTimeFuture {
+		t.Fatalf("future time reply = %q, want %q", got, enMessages.editTimeFuture)
+	}
+
+	// Valid HH:MM (14:30) keeps yesterday's date 2026-12-10 -> 12:30 UTC.
+	h.HandleUpdate(ctx, sender, msgUpdate(802, 802, "14:30"))
+	if _, ok := h.getAwaitingEditTime(802); ok {
+		t.Fatal("expected awaitingEditTime to be cleared after valid edit")
+	}
+	gotMeal, err := store.GetMeal(ctx, 802, mealID)
+	if err != nil || gotMeal == nil {
+		t.Fatalf("GetMeal after HH:MM edit = %+v, %v", gotMeal, err)
+	}
+	wantHHMM := time.Date(2026, 12, 10, 12, 30, 0, 0, time.UTC)
+	if !gotMeal.RecordedAt.Equal(wantHHMM) || gotMeal.SatietyBefore != 2 || gotMeal.SatietyAfter != 9 {
+		t.Fatalf("meal after HH:MM edit = %+v, want RecordedAt=%v before=2 after=9", gotMeal, wantHHMM)
+	}
+	if txt := sender.sentMessages[len(sender.sentMessages)-1].Text; !strings.Contains(txt, "10.12.2026 14:30") {
+		t.Fatalf("updated detail missing 10.12.2026 14:30: %q", txt)
+	}
+
+	// Full timestamp YYYY-MM-DD HH:MM updates both date and time.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-et2", 802, 802, 21, fmt.Sprintf("history:edit:time:%d:0", mealID)))
+	h.HandleUpdate(ctx, sender, msgUpdate(802, 802, "2026-12-09 19:15"))
+	gotMeal2, err := store.GetMeal(ctx, 802, mealID)
+	if err != nil || gotMeal2 == nil {
+		t.Fatalf("GetMeal after full timestamp edit = %+v, %v", gotMeal2, err)
+	}
+	wantFull := time.Date(2026, 12, 9, 17, 15, 0, 0, time.UTC)
+	if !gotMeal2.RecordedAt.Equal(wantFull) {
+		t.Fatalf("RecordedAt = %v, want %v", gotMeal2.RecordedAt, wantFull)
+	}
+
+	// /cancel clears awaitingEditTime without modifying the meal.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-et3", 802, 802, 22, fmt.Sprintf("history:edit:time:%d:0", mealID)))
+	h.HandleUpdate(ctx, sender, msgUpdate(802, 802, "/cancel"))
+	if _, ok := h.getAwaitingEditTime(802); ok {
+		t.Fatal("expected /cancel to clear awaitingEditTime")
+	}
+	gotMeal3, _ := store.GetMeal(ctx, 802, mealID)
+	if !gotMeal3.RecordedAt.Equal(wantFull) {
+		t.Fatalf("meal changed after /cancel: %+v", gotMeal3)
+	}
+}
+
+func TestHistoryDeleteConfirmClampingIsolationAndRussian(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	// Seed 6 meals for user 803 (page 0 has 5, page 1 has 1 — oldest meal is ids[0]).
+	base := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	var ids []int64
+	for i := 0; i < 6; i++ {
+		id, err := store.SaveMeal(ctx, storage.Meal{
+			UserID:        803,
+			RecordedAt:    base.Add(time.Duration(i) * time.Hour),
+			SatietyBefore: 3,
+			SatietyAfter:  8,
+		})
+		if err != nil {
+			t.Fatalf("SaveMeal %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+
+	// Cross-user delete/edit attempts by user 804 are rejected.
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-x-del", 804, 804, 30, fmt.Sprintf("history:delconfirm:%d:0", ids[0])))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbMealNotFound {
+		t.Fatalf("cross-user delete answer = %q, want %q", got, enMessages.cbMealNotFound)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-x-set", 804, 804, 30, fmt.Sprintf("history:set:before:%d:0:1", ids[0])))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbMealNotFound {
+		t.Fatalf("cross-user edit answer = %q, want %q", got, enMessages.cbMealNotFound)
+	}
+	stillThere, err := store.GetMeal(ctx, 803, ids[0])
+	if err != nil || stillThere == nil || stillThere.SatietyBefore != 3 {
+		t.Fatalf("user 803 meal affected by cross-user attempts: %+v, %v", stillThere, err)
+	}
+
+	// Tap Delete on oldest meal (page 1) in Russian -> shows confirmation, does not delete yet.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ru-del", 803, 803, "ru", 31, fmt.Sprintf("history:del:%d:1", ids[0])))
+	if txt := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(txt, "Удалить эту запись") {
+		t.Fatalf("ru delete confirm prompt = %q", txt)
+	}
+	if m, _ := store.GetMeal(ctx, 803, ids[0]); m == nil {
+		t.Fatal("meal must not be deleted before confirmation")
+	}
+
+	// Cancel deletion via Back -> returns to detail card in Russian.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ru-back", 803, 803, "ru", 31, fmt.Sprintf("history:view:%d:1", ids[0])))
+	if txt := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(txt, "Запись о приёме пищи") {
+		t.Fatalf("ru detail after cancel delete = %q", txt)
+	}
+
+	// Confirm deletion of the sole meal on page 1 -> clamps back to page 1/1 (5 remaining meals).
+	h.HandleUpdate(ctx, sender, cbUpdateLang("cb-ru-delok", 803, 803, "ru", 31, fmt.Sprintf("history:delconfirm:%d:1", ids[0])))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != ruMessages.cbDeleted {
+		t.Fatalf("ru deleted cb = %q, want %q", got, ruMessages.cbDeleted)
+	}
+	if txt := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(txt, "стр. 1/1") || !strings.Contains(txt, "всего: 5") {
+		t.Fatalf("clamped history after delete = %q", txt)
+	}
+	if m, _ := store.GetMeal(ctx, 803, ids[0]); m != nil {
+		t.Fatalf("deleted meal still exists: %+v", m)
+	}
+
+	// Delete the single meal of a new user -> shows empty history message.
+	onlyID, err := store.SaveMeal(ctx, storage.Meal{
+		UserID:        805,
+		RecordedAt:    base,
+		SatietyBefore: 4,
+		SatietyAfter:  7,
+	})
+	if err != nil {
+		t.Fatalf("SaveMeal user 805: %v", err)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("cb-805-del", 805, 805, 32, fmt.Sprintf("history:delconfirm:%d:0", onlyID)))
+	if txt := sender.editedMsgs[len(sender.editedMsgs)-1].Text; txt != enMessages.historyEmpty {
+		t.Fatalf("after deleting last meal = %q, want %q", txt, enMessages.historyEmpty)
 	}
 }

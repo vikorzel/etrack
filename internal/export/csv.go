@@ -48,13 +48,21 @@ func BuildMealsCSV(meals []storage.Meal, loc *time.Location) ([]byte, error) {
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 
-	header := []string{"id", "date", "time", "recorded_at", "satiety_before", "satiety_after", "delta"}
+	header := []string{"id", "date", "time", "recorded_at", "satiety_before", "satiety_after", "delta", "finished_at", "backdated"}
 	if err := w.Write(header); err != nil {
 		return nil, fmt.Errorf("write csv header: %w", err)
 	}
 
 	for _, m := range meals {
 		t := m.RecordedAt.In(loc)
+		finishedAt := ""
+		if m.FinishedAt != nil && !m.FinishedAt.IsZero() {
+			finishedAt = m.FinishedAt.In(loc).Format(time.RFC3339)
+		}
+		backdated := "0"
+		if m.Backdated {
+			backdated = "1"
+		}
 		row := []string{
 			strconv.FormatInt(m.ID, 10),
 			t.Format("2006-01-02"),
@@ -63,6 +71,8 @@ func BuildMealsCSV(meals []storage.Meal, loc *time.Location) ([]byte, error) {
 			strconv.Itoa(m.SatietyBefore),
 			strconv.Itoa(m.SatietyAfter),
 			strconv.Itoa(m.SatietyAfter - m.SatietyBefore),
+			finishedAt,
+			backdated,
 		}
 		if err := w.Write(row); err != nil {
 			return nil, fmt.Errorf("write csv row %d: %w", m.ID, err)

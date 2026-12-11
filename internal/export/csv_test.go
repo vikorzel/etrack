@@ -12,11 +12,14 @@ import (
 
 func TestBuildMealsCSV(t *testing.T) {
 	loc := time.FixedZone("UTC+2", 2*3600)
+	finished1 := time.Date(2026, 11, 24, 8, 35, 30, 0, time.UTC)
 	meals := []storage.Meal{
 		{
 			ID:            1,
 			UserID:        42,
 			RecordedAt:    time.Date(2026, 11, 24, 8, 15, 30, 0, time.UTC),
+			FinishedAt:    &finished1,
+			Backdated:     false,
 			SatietyBefore: 3,
 			SatietyAfter:  8,
 		},
@@ -24,6 +27,8 @@ func TestBuildMealsCSV(t *testing.T) {
 			ID:            2,
 			UserID:        42,
 			RecordedAt:    time.Date(2026, 11, 24, 18, 0, 0, 0, time.UTC),
+			FinishedAt:    nil,
+			Backdated:     true,
 			SatietyBefore: 6,
 			SatietyAfter:  6,
 		},
@@ -49,23 +54,28 @@ func TestBuildMealsCSV(t *testing.T) {
 		t.Fatalf("len(records) = %d, want 4", len(records))
 	}
 
-	wantHeader := []string{"id", "date", "time", "recorded_at", "satiety_before", "satiety_after", "delta"}
+	wantHeader := []string{"id", "date", "time", "recorded_at", "satiety_before", "satiety_after", "delta", "finished_at", "backdated"}
+	if len(records[0]) != len(wantHeader) {
+		t.Fatalf("len(header) = %d, want %d", len(records[0]), len(wantHeader))
+	}
 	for i, col := range wantHeader {
 		if records[0][i] != col {
 			t.Fatalf("header[%d] = %q, want %q", i, records[0][i], col)
 		}
 	}
 
-	// Row 1: 08:15:30 UTC -> 10:15:30 +02:00, delta +5
-	if records[1][1] != "2026-11-24" || records[1][2] != "10:15:30" || records[1][6] != "5" {
+	// Row 1: 08:15:30 UTC -> 10:15:30 +02:00, delta +5, finished_at 10:35:30+02:00, backdated 0
+	if records[1][1] != "2026-11-24" || records[1][2] != "10:15:30" || records[1][6] != "5" ||
+		records[1][7] != "2026-11-24T10:35:30+02:00" || records[1][8] != "0" {
 		t.Fatalf("unexpected row 1: %v", records[1])
 	}
-	// Row 2: delta 0
-	if records[2][6] != "0" {
-		t.Fatalf("row 2 delta = %q, want 0", records[2][6])
+	// Row 2: delta 0, finished_at empty, backdated 1
+	if records[2][6] != "0" || records[2][7] != "" || records[2][8] != "1" {
+		t.Fatalf("unexpected row 2: %v", records[2])
 	}
-	// Row 3: 22:30:00 UTC -> next local day 2026-11-25 00:30:00, delta -2
-	if records[3][1] != "2026-11-25" || records[3][2] != "00:30:00" || records[3][6] != "-2" {
+	// Row 3: 22:30:00 UTC -> next local day 2026-11-25 00:30:00, delta -2, legacy finished_at empty, backdated 0
+	if records[3][1] != "2026-11-25" || records[3][2] != "00:30:00" || records[3][6] != "-2" ||
+		records[3][7] != "" || records[3][8] != "0" {
 		t.Fatalf("unexpected row 3: %v", records[3])
 	}
 }

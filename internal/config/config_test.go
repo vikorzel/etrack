@@ -36,6 +36,7 @@ func unsetConfigEnv(t *testing.T) {
 		"DB_PATH",
 		"BOT_TIMEZONE",
 		"WEIGH_IN_INTERVAL",
+		"AFTER_QUESTION_DELAY",
 		"ADMIN_PASSPHRASE",
 		"ADMIN_SESSION_TTL",
 	}
@@ -72,6 +73,9 @@ func TestLoadFromEnvFileAndDefaults(t *testing.T) {
 	if cfg.WeighInInterval != DefaultWeighInInterval {
 		t.Fatalf("WeighInInterval = %d, want %d", cfg.WeighInInterval, DefaultWeighInInterval)
 	}
+	if cfg.AfterQuestionDelay != DefaultAfterQuestionDelay {
+		t.Fatalf("AfterQuestionDelay = %v, want %v", cfg.AfterQuestionDelay, DefaultAfterQuestionDelay)
+	}
 	if cfg.AdminPassphrase != "" {
 		t.Fatalf("AdminPassphrase = %q, want empty", cfg.AdminPassphrase)
 	}
@@ -89,9 +93,10 @@ func TestLoadEnvOverridesFile(t *testing.T) {
 	t.Setenv("DB_PATH", "/tmp/custom.db")
 	t.Setenv("BOT_TIMEZONE", "UTC")
 	t.Setenv("WEIGH_IN_INTERVAL", "20")
+	t.Setenv("AFTER_QUESTION_DELAY", "30")
 
 	envPath := filepath.Join(t.TempDir(), ".env")
-	content := "TELEGRAM_BOT_TOKEN='file-token'\nDB_PATH=file.db\nBOT_TIMEZONE=Invalid/Zone\nWEIGH_IN_INTERVAL=bad\n"
+	content := "TELEGRAM_BOT_TOKEN='file-token'\nDB_PATH=file.db\nBOT_TIMEZONE=Invalid/Zone\nWEIGH_IN_INTERVAL=bad\nAFTER_QUESTION_DELAY=bad\n"
 	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
 		t.Fatalf("write .env: %v", err)
 	}
@@ -111,6 +116,9 @@ func TestLoadEnvOverridesFile(t *testing.T) {
 	}
 	if cfg.WeighInInterval != 20 {
 		t.Fatalf("WeighInInterval = %d, want 20", cfg.WeighInInterval)
+	}
+	if cfg.AfterQuestionDelay != 30*time.Minute {
+		t.Fatalf("AfterQuestionDelay = %v, want 30m", cfg.AfterQuestionDelay)
 	}
 	if cfg.Source != "env" {
 		t.Fatalf("Source = %q, want %q", cfg.Source, "env")
@@ -163,6 +171,32 @@ func TestLoadWeighInIntervalLocalValidation(t *testing.T) {
 	})
 }
 
+func TestLoadAfterQuestionDelayLocalValidation(t *testing.T) {
+	for _, raw := range []string{"abc", "-1", "12.5"} {
+		t.Run("invalid_"+raw, func(t *testing.T) {
+			unsetConfigEnv(t)
+			t.Setenv("TELEGRAM_BOT_TOKEN", "ok")
+			t.Setenv("AFTER_QUESTION_DELAY", raw)
+			if _, err := Load(context.Background(), ""); err == nil {
+				t.Fatalf("expected error for AFTER_QUESTION_DELAY=%q", raw)
+			}
+		})
+	}
+
+	t.Run("zero_uses_default", func(t *testing.T) {
+		unsetConfigEnv(t)
+		t.Setenv("TELEGRAM_BOT_TOKEN", "ok")
+		t.Setenv("AFTER_QUESTION_DELAY", "0")
+		cfg, err := Load(context.Background(), "")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.AfterQuestionDelay != DefaultAfterQuestionDelay {
+			t.Fatalf("AfterQuestionDelay = %v, want %v", cfg.AfterQuestionDelay, DefaultAfterQuestionDelay)
+		}
+	})
+}
+
 func TestLoadFromPocketBaseSuccess(t *testing.T) {
 	unsetConfigEnv(t)
 	t.Setenv("PB_CONFIG_HOST", "https://pb.internal:8090")
@@ -181,7 +215,8 @@ func TestLoadFromPocketBaseSuccess(t *testing.T) {
 					"telegram_bot_token": "pb-secret-token",
 					"db_path": "/data/meals.db",
 					"bot_timezone": "UTC",
-					"weigh_in_interval": 10
+					"weigh_in_interval": 10,
+					"after_question_delay": 25
 				}]
 			}`), nil
 		}),
@@ -218,6 +253,9 @@ func TestLoadFromPocketBaseSuccess(t *testing.T) {
 	}
 	if cfg.WeighInInterval != 10 {
 		t.Fatalf("WeighInInterval = %d, want 10", cfg.WeighInInterval)
+	}
+	if cfg.AfterQuestionDelay != 25*time.Minute {
+		t.Fatalf("AfterQuestionDelay = %v, want 25m", cfg.AfterQuestionDelay)
 	}
 	if cfg.Source != "pocketbase" {
 		t.Fatalf("Source = %q, want %q", cfg.Source, "pocketbase")
@@ -264,6 +302,9 @@ func TestLoadFromPocketBaseCustomCollectionAppAndDefaults(t *testing.T) {
 	}
 	if cfg.WeighInInterval != DefaultWeighInInterval {
 		t.Fatalf("WeighInInterval = %d, want %d", cfg.WeighInInterval, DefaultWeighInInterval)
+	}
+	if cfg.AfterQuestionDelay != DefaultAfterQuestionDelay {
+		t.Fatalf("AfterQuestionDelay = %v, want %v", cfg.AfterQuestionDelay, DefaultAfterQuestionDelay)
 	}
 	if cfg.Source != "pocketbase" {
 		t.Fatalf("Source = %q, want pocketbase", cfg.Source)
@@ -355,6 +396,13 @@ func TestLoadFromPocketBaseErrors(t *testing.T) {
 			host: "http://pb.internal:8090",
 			transport: func(*http.Request) (*http.Response, error) {
 				return jsonResponse(http.StatusOK, `{"items":[{"app":"meal-bot","telegram_bot_token":"tok","weigh_in_interval":-5}]}`), nil
+			},
+		},
+		{
+			name: "negative after_question_delay in record",
+			host: "http://pb.internal:8090",
+			transport: func(*http.Request) (*http.Response, error) {
+				return jsonResponse(http.StatusOK, `{"items":[{"app":"meal-bot","telegram_bot_token":"tok","after_question_delay":-5}]}`), nil
 			},
 		},
 		{

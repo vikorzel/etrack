@@ -3,8 +3,11 @@ package bot
 import (
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/go-telegram/bot/models"
+
+	"meal-bot/internal/storage"
 )
 
 func mainKeyboard(locale Locale) *models.ReplyKeyboardMarkup {
@@ -13,6 +16,9 @@ func mainKeyboard(locale Locale) *models.ReplyKeyboardMarkup {
 		Keyboard: [][]models.KeyboardButton{
 			{
 				{Text: msgs.btnRecordMeal},
+			},
+			{
+				{Text: msgs.btnHistory},
 				{Text: msgs.btnExportCSV},
 			},
 		},
@@ -27,6 +33,76 @@ func satietyBeforeKeyboard(locale Locale) *models.InlineKeyboardMarkup {
 		return fmt.Sprintf("meal:before:%d", n)
 	})
 	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnBackdate, CallbackData: "meal:backdate:menu"},
+		{Text: msgs.btnCancel, CallbackData: "meal:cancel"},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func pendingWaitingKeyboard(locale Locale, pendingID int64) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{
+				{Text: msgs.btnAlreadyAte, CallbackData: fmt.Sprintf("meal:pending:now:%d", pendingID)},
+			},
+			{
+				{Text: msgs.btnCancel, CallbackData: fmt.Sprintf("meal:pending:cancel:%d", pendingID)},
+			},
+		},
+	}
+}
+
+func pendingAfterKeyboard(locale Locale, pendingID int64) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("meal:pending:after:%d:%d", pendingID, n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnCancel, CallbackData: fmt.Sprintf("meal:pending:cancel:%d", pendingID)},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func backdateMenuKeyboard(locale Locale) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{
+				{Text: msgs.btnBackdate30m, CallbackData: "meal:backdate:offset:30"},
+				{Text: msgs.btnBackdate1h, CallbackData: "meal:backdate:offset:60"},
+				{Text: msgs.btnBackdate2h, CallbackData: "meal:backdate:offset:120"},
+			},
+			{
+				{Text: msgs.btnBackdateCustom, CallbackData: "meal:backdate:custom"},
+			},
+			{
+				{Text: msgs.btnBack, CallbackData: "meal:back"},
+				{Text: msgs.btnCancel, CallbackData: "meal:cancel"},
+			},
+		},
+	}
+}
+
+func backdatedBeforeKeyboard(locale Locale, ts int64) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("meal:bd:before:%d:%d", ts, n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnBack, CallbackData: "meal:backdate:menu"},
+		{Text: msgs.btnCancel, CallbackData: "meal:cancel"},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func backdatedAfterKeyboard(locale Locale, ts int64, before int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("meal:bd:after:%d:%d:%d", ts, before, n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnBack, CallbackData: fmt.Sprintf("meal:bd:back:%d", ts)},
 		{Text: msgs.btnCancel, CallbackData: "meal:cancel"},
 	})
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
@@ -109,6 +185,83 @@ func exportPeriodKeyboard(locale Locale) *models.InlineKeyboardMarkup {
 			},
 			{
 				{Text: msgs.btnCancel, CallbackData: "export:cancel"},
+			},
+		},
+	}
+}
+
+func historyListKeyboard(locale Locale, loc *time.Location, meals []storage.Meal, page, totalPages int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := make([][]models.InlineKeyboardButton, 0, len(meals)+2)
+	for _, m := range meals {
+		label := fmt.Sprintf("%s  (%d → %d)", m.RecordedAt.In(loc).Format("02.01 15:04"), m.SatietyBefore, m.SatietyAfter)
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: label, CallbackData: fmt.Sprintf("history:view:%d:%d", m.ID, page)},
+		})
+	}
+
+	var navRow []models.InlineKeyboardButton
+	if page > 0 {
+		navRow = append(navRow, models.InlineKeyboardButton{
+			Text:         msgs.btnPrevPage,
+			CallbackData: fmt.Sprintf("history:list:%d", page-1),
+		})
+	}
+	if page+1 < totalPages {
+		navRow = append(navRow, models.InlineKeyboardButton{
+			Text:         msgs.btnNextPage,
+			CallbackData: fmt.Sprintf("history:list:%d", page+1),
+		})
+	}
+	if len(navRow) > 0 {
+		rows = append(rows, navRow)
+	}
+
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnCancel, CallbackData: "history:close"},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func mealDetailKeyboard(locale Locale, mealID int64, page int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{
+				{Text: msgs.btnEditBefore, CallbackData: fmt.Sprintf("history:edit:before:%d:%d", mealID, page)},
+				{Text: msgs.btnEditAfter, CallbackData: fmt.Sprintf("history:edit:after:%d:%d", mealID, page)},
+			},
+			{
+				{Text: msgs.btnEditTime, CallbackData: fmt.Sprintf("history:edit:time:%d:%d", mealID, page)},
+				{Text: msgs.btnDeleteMeal, CallbackData: fmt.Sprintf("history:del:%d:%d", mealID, page)},
+			},
+			{
+				{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:list:%d", page)},
+			},
+		},
+	}
+}
+
+func mealEditSatietyKeyboard(locale Locale, field string, mealID int64, page int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("history:set:%s:%d:%d:%d", field, mealID, page, n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:view:%d:%d", mealID, page)},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func mealDeleteConfirmKeyboard(locale Locale, mealID int64, page int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{
+				{Text: msgs.btnConfirmDelete, CallbackData: fmt.Sprintf("history:delconfirm:%d:%d", mealID, page)},
+			},
+			{
+				{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:view:%d:%d", mealID, page)},
 			},
 		},
 	}

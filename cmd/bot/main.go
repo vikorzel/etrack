@@ -44,6 +44,7 @@ func main() {
 		store,
 		cfg.Location,
 		cfg.WeighInInterval,
+		mealbot.WithAfterQuestionDelay(cfg.AfterQuestionDelay),
 		mealbot.WithAdmin(cfg.AdminPassphrase, cfg.AdminSessionTTL),
 		mealbot.WithVersion(version),
 	)
@@ -53,6 +54,8 @@ func main() {
 		log.Fatalf("create telegram bot: %v", err)
 	}
 
-	log.Printf("meal-bot started (version=%s, source=%s, db=%s, timezone=%s, weigh_in_interval=%d)", version, cfg.Source, cfg.DBPath, cfg.Location.String(), cfg.WeighInInterval)
+	go handler.RunPendingMealScheduler(ctx, b)
+
+	log.Printf("meal-bot started (version=%s, source=%s, db=%s, timezone=%s, weigh_in_interval=%d, after_question_delay=%s)", version, cfg.Source, cfg.DBPath, cfg.Location.String(), cfg.WeighInInterval, cfg.AfterQuestionDelay)
 	b.Start(ctx)
 }

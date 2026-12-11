@@ -22,6 +22,9 @@ const (
 	// DefaultAdminSessionTTL is the default duration of an authenticated admin session.
 	DefaultAdminSessionTTL = 15 * time.Minute
 
+	// DefaultAfterQuestionDelay is the default delay before prompting for post-meal satiety.
+	DefaultAfterQuestionDelay = 20 * time.Minute
+
 	defaultDBPath       = "meals.db"
 	defaultPBCollection = "configs"
 	defaultPBApp        = "meal-bot"
@@ -29,13 +32,14 @@ const (
 
 // Config holds runtime settings for the Telegram meal-tracking bot.
 type Config struct {
-	Token           string
-	DBPath          string
-	Location        *time.Location
-	WeighInInterval int
-	AdminPassphrase string
-	AdminSessionTTL time.Duration
-	Source          string
+	Token              string
+	DBPath             string
+	Location           *time.Location
+	WeighInInterval    int
+	AfterQuestionDelay time.Duration
+	AdminPassphrase    string
+	AdminSessionTTL    time.Duration
+	Source             string
 }
 
 type pbRecordsResponse struct {
@@ -43,13 +47,14 @@ type pbRecordsResponse struct {
 }
 
 type pbConfigRecord struct {
-	App              string `json:"app"`
-	TelegramBotToken string `json:"telegram_bot_token"`
-	DBPath           string `json:"db_path"`
-	BotTimezone      string `json:"bot_timezone"`
-	WeighInInterval  int    `json:"weigh_in_interval"`
-	AdminPassphrase  string `json:"admin_passphrase"`
-	AdminSessionTTL  string `json:"admin_session_ttl"`
+	App                string `json:"app"`
+	TelegramBotToken   string `json:"telegram_bot_token"`
+	DBPath             string `json:"db_path"`
+	BotTimezone        string `json:"bot_timezone"`
+	WeighInInterval    int    `json:"weigh_in_interval"`
+	AfterQuestionDelay int    `json:"after_question_delay"`
+	AdminPassphrase    string `json:"admin_passphrase"`
+	AdminSessionTTL    string `json:"admin_session_ttl"`
 }
 
 // Load reads configuration from PocketBase when PB_CONFIG_HOST is set,
@@ -100,11 +105,21 @@ func loadWithClient(ctx context.Context, envPath string, client *http.Client) (C
 		weighInInterval = parsed
 	}
 
+	afterQuestionDelayMin := 0
+	if rawDelay := lookup("AFTER_QUESTION_DELAY"); rawDelay != "" {
+		parsed, err := strconv.Atoi(rawDelay)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid AFTER_QUESTION_DELAY %q: must be an integer", rawDelay)
+		}
+		afterQuestionDelayMin = parsed
+	}
+
 	return buildConfig(
 		lookup("TELEGRAM_BOT_TOKEN"),
 		lookup("DB_PATH"),
 		lookup("BOT_TIMEZONE"),
 		weighInInterval,
+		afterQuestionDelayMin,
 		lookup("ADMIN_PASSPHRASE"),
 		lookup("ADMIN_SESSION_TTL"),
 		"env",
@@ -151,7 +166,7 @@ func loadFromPocketBase(ctx context.Context, client *http.Client, host, collecti
 	}
 
 	rec := payload.Items[0]
-	return buildConfig(rec.TelegramBotToken, rec.DBPath, rec.BotTimezone, rec.WeighInInterval, rec.AdminPassphrase, rec.AdminSessionTTL, "pocketbase")
+	return buildConfig(rec.TelegramBotToken, rec.DBPath, rec.BotTimezone, rec.WeighInInterval, rec.AfterQuestionDelay, rec.AdminPassphrase, rec.AdminSessionTTL, "pocketbase")
 }
 
 func normalizePBEndpoint(host, collection, appName string) (string, error) {
@@ -187,7 +202,7 @@ func normalizePBEndpoint(host, collection, appName string) (string, error) {
 	return u.String(), nil
 }
 
-func buildConfig(token, dbPath, tz string, weighInInterval int, adminPassphrase, adminSessionTTL, source string) (Config, error) {
+func buildConfig(token, dbPath, tz string, weighInInterval, afterQuestionDelayMin int, adminPassphrase, adminSessionTTL, source string) (Config, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		if source == "pocketbase" {
@@ -220,6 +235,17 @@ func buildConfig(token, dbPath, tz string, weighInInterval int, adminPassphrase,
 		weighInInterval = DefaultWeighInInterval
 	}
 
+	if afterQuestionDelayMin < 0 {
+		if source == "pocketbase" {
+			return Config{}, fmt.Errorf("invalid after_question_delay %d in PocketBase config record: must be >= 0", afterQuestionDelayMin)
+		}
+		return Config{}, fmt.Errorf("invalid AFTER_QUESTION_DELAY %d: must be >= 0", afterQuestionDelayMin)
+	}
+	afterQuestionDelay := DefaultAfterQuestionDelay
+	if afterQuestionDelayMin > 0 {
+		afterQuestionDelay = time.Duration(afterQuestionDelayMin) * time.Minute
+	}
+
 	adminPassphrase = strings.TrimSpace(adminPassphrase)
 	sessionTTL := DefaultAdminSessionTTL
 	if rawTTL := strings.TrimSpace(adminSessionTTL); rawTTL != "" {
@@ -234,13 +260,14 @@ func buildConfig(token, dbPath, tz string, weighInInterval int, adminPassphrase,
 	}
 
 	return Config{
-		Token:           token,
-		DBPath:          dbPath,
-		Location:        loc,
-		WeighInInterval: weighInInterval,
-		AdminPassphrase: adminPassphrase,
-		AdminSessionTTL: sessionTTL,
-		Source:          source,
+		Token:              token,
+		DBPath:             dbPath,
+		Location:           loc,
+		WeighInInterval:    weighInInterval,
+		AfterQuestionDelay: afterQuestionDelay,
+		AdminPassphrase:    adminPassphrase,
+		AdminSessionTTL:    sessionTTL,
+		Source:             source,
 	}, nil
 }
 
