@@ -386,8 +386,8 @@ INSERT INTO meals (user_id, recorded_at, satiety_before, satiety_after) VALUES (
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if userVersion != 2 {
-		t.Fatalf("user_version = %d, want 2", userVersion)
+	if userVersion != 3 {
+		t.Fatalf("user_version = %d, want 3", userVersion)
 	}
 }
 
@@ -753,3 +753,311 @@ func TestGetListUpdateDeleteMealsAndIsolation(t *testing.T) {
 		t.Fatalf("CountMeals after delete = %d, %v; want 6, nil", count, err)
 	}
 }
+
+func TestFreshAndV2UpgradeToV3Migration(t *testing.T) {
+	// Fresh database must be at user_version 3.
+	fresh := openTestStore(t)
+	var freshVersion int
+	if err := fresh.db.QueryRow(`PRAGMA user_version`).Scan(&freshVersion); err != nil {
+		t.Fatalf("read fresh user_version: %v", err)
+	}
+	if freshVersion != 3 {
+		t.Fatalf("fresh user_version = %d, want 3", freshVersion)
+	}
+
+	// Build a v2 database with existing meal, pending meal, and weight.
+	dbPath := filepath.Join(t.TempDir(), "v2.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open v2 sqlite: %v", err)
+	}
+	if err := migrateToV1(rawDB); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("migrateToV1: %v", err)
+	}
+	if err := migrateToV2(rawDB); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("migrateToV2: %v", err)
+	}
+	const seedV2 = `
+INSERT INTO meals (user_id, recorded_at, finished_at, backdated, satiety_before, satiety_after, next_satiety_target)
+VALUES (42, 1700000000, 1700001200, 0, 3, 8, 4);
+INSERT INTO weights (user_id, recorded_at, weight_kg)
+VALUES (42, 1700002000, 72.5);
+INSERT INTO pending_meals (user_id, chat_id, locale, started_at, satiety_before, remind_at, reminded_at, status)
+VALUES (42, 42, 'en', 1700003000, 4, 1700004200, NULL, 'pending');`
+	if _, err := rawDB.Exec(seedV2); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v2 db: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close v2 db: %v", err)
+	}
+
+	store, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore upgrade from v2: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	var v int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		t.Fatalf("read upgraded user_version: %v", err)
+	}
+	if v != 3 {
+		t.Fatalf("upgraded user_version = %d, want 3", v)
+	}
+
+	ctx := context.Background()
+	meals, err := store.ListMeals(ctx, 42, nil, nil)
+	if err != nil || len(meals) != 1 || meals[0].SatietyBefore != 3 || meals[0].SatietyAfter != 8 {
+		t.Fatalf("meals after v2->v3 upgrade = %+v, err=%v", meals, err)
+	}
+	weights, err := store.ListWeights(ctx, 42, nil, nil)
+	if err != nil || len(weights) != 1 || weights[0].WeightKg != 72.5 {
+		t.Fatalf("weights after v2->v3 upgrade = %+v, err=%v", weights, err)
+	}
+	pm, err := store.GetPendingMeal(ctx, 42, 1)
+	if err != nil || pm == nil || pm.Status != PendingStatusPending {
+		t.Fatalf("pending meal after v2->v3 upgrade = %+v, err=%v", pm, err)
+	}
+	snackID, err := store.SaveSnack(ctx, Snack{
+		UserID:        42,
+		RecordedAt:    time.Unix(1700005000, 0).UTC(),
+		SatietyBefore: 5,
+		Backdated:     true,
+	})
+	if err != nil || snackID <= 0 {
+		t.Fatalf("SaveSnack on upgraded db = %d, %v", snackID, err)
+	}
+}
+
+func TestSnackCRUDValidationAndIsolation(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	// Validation on SaveSnack.
+	for i, bad := range []Snack{
+		{UserID: 0, SatietyBefore: 5},
+		{UserID: 100, SatietyBefore: 0},
+		{UserID: 100, SatietyBefore: 11},
+	} {
+		if _, err := store.SaveSnack(ctx, bad); err == nil {
+			t.Errorf("SaveSnack invalid case %d (%+v): expected error, got nil", i, bad)
+		}
+	}
+
+	t1 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+
+	id1, err := store.SaveSnack(ctx, Snack{UserID: 100, RecordedAt: t1, SatietyBefore: 4, Backdated: true})
+	if err != nil {
+		t.Fatalf("SaveSnack 1: %v", err)
+	}
+	id2, err := store.SaveSnack(ctx, Snack{UserID: 100, RecordedAt: t2, SatietyBefore: 5, Backdated: false})
+	if err != nil {
+		t.Fatalf("SaveSnack 2: %v", err)
+	}
+	if _, err := store.SaveSnack(ctx, Snack{UserID: 100, RecordedAt: t3, SatietyBefore: 6}); err != nil {
+		t.Fatalf("SaveSnack 3: %v", err)
+	}
+	otherID, err := store.SaveSnack(ctx, Snack{UserID: 200, RecordedAt: t2, SatietyBefore: 3})
+	if err != nil {
+		t.Fatalf("SaveSnack user 200: %v", err)
+	}
+
+	// ListSnacks bounds and isolation.
+	all100, err := store.ListSnacks(ctx, 100, nil, nil)
+	if err != nil || len(all100) != 3 {
+		t.Fatalf("ListSnacks(100) = %+v, %v; want 3", all100, err)
+	}
+	bounded, err := store.ListSnacks(ctx, 100, &t1, &t3)
+	if err != nil || len(bounded) != 2 || bounded[0].ID != id1 || bounded[1].ID != id2 {
+		t.Fatalf("ListSnacks bounded = %+v, %v; want [id1, id2]", bounded, err)
+	}
+	all200, err := store.ListSnacks(ctx, 200, nil, nil)
+	if err != nil || len(all200) != 1 || all200[0].ID != otherID {
+		t.Fatalf("ListSnacks(200) = %+v, %v; want [otherID]", all200, err)
+	}
+
+	// GetSnack own and cross-user.
+	got, err := store.GetSnack(ctx, 100, id1)
+	if err != nil || got == nil || !got.Backdated || got.SatietyBefore != 4 || !got.RecordedAt.Equal(t1) {
+		t.Fatalf("GetSnack own = %+v, %v", got, err)
+	}
+	if cross, err := store.GetSnack(ctx, 100, otherID); err != nil || cross != nil {
+		t.Fatalf("GetSnack cross-user = %+v, %v; want nil, nil", cross, err)
+	}
+
+	// UpdateSnack preserves backdated and enforces ownership + validation.
+	newTime := t1.Add(30 * time.Minute)
+	if err := store.UpdateSnack(ctx, Snack{ID: id1, UserID: 100, RecordedAt: newTime, SatietyBefore: 7}); err != nil {
+		t.Fatalf("UpdateSnack own: %v", err)
+	}
+	updated, err := store.GetSnack(ctx, 100, id1)
+	if err != nil || updated == nil || !updated.RecordedAt.Equal(newTime) || updated.SatietyBefore != 7 || !updated.Backdated {
+		t.Fatalf("GetSnack after update = %+v, %v", updated, err)
+	}
+	if err := store.UpdateSnack(ctx, Snack{ID: otherID, UserID: 100, RecordedAt: newTime, SatietyBefore: 5}); !errors.Is(err, ErrSnackNotFound) {
+		t.Fatalf("cross-user UpdateSnack err = %v, want ErrSnackNotFound", err)
+	}
+	if err := store.UpdateSnack(ctx, Snack{ID: id1, UserID: 100, RecordedAt: newTime, SatietyBefore: 0}); err == nil {
+		t.Fatal("expected UpdateSnack error for satiety_before=0")
+	}
+	if err := store.UpdateSnack(ctx, Snack{ID: id1, UserID: 100, SatietyBefore: 5}); err == nil {
+		t.Fatal("expected UpdateSnack error for zero recorded_at")
+	}
+
+	// DeleteSnack cross-user vs own.
+	if err := store.DeleteSnack(ctx, 100, otherID); !errors.Is(err, ErrSnackNotFound) {
+		t.Fatalf("cross-user DeleteSnack err = %v, want ErrSnackNotFound", err)
+	}
+	if otherStill, err := store.GetSnack(ctx, 200, otherID); err != nil || otherStill == nil {
+		t.Fatalf("user 200 snack should still exist: %+v, %v", otherStill, err)
+	}
+	if err := store.DeleteSnack(ctx, 100, id2); err != nil {
+		t.Fatalf("DeleteSnack own: %v", err)
+	}
+	if err := store.DeleteSnack(ctx, 100, id2); !errors.Is(err, ErrSnackNotFound) {
+		t.Fatalf("duplicate DeleteSnack err = %v, want ErrSnackNotFound", err)
+	}
+}
+
+func TestListRecentHistoryMixedOrderingAndPagination(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+
+	// Interleave 4 meals and 3 snacks for user 100, including one timestamp tie between a meal and a snack.
+	m1, err := store.SaveMeal(ctx, Meal{UserID: 100, RecordedAt: base, SatietyBefore: 3, SatietyAfter: 7})
+	if err != nil {
+		t.Fatalf("SaveMeal m1: %v", err)
+	}
+	s1, err := store.SaveSnack(ctx, Snack{UserID: 100, RecordedAt: base.Add(1 * time.Hour), SatietyBefore: 4})
+	if err != nil {
+		t.Fatalf("SaveSnack s1: %v", err)
+	}
+	m2, err := store.SaveMeal(ctx, Meal{UserID: 100, RecordedAt: base.Add(2 * time.Hour), SatietyBefore: 2, SatietyAfter: 8})
+	if err != nil {
+		t.Fatalf("SaveMeal m2: %v", err)
+	}
+	// Tie at +2h: meal comes before snack (kind ASC).
+	s2, err := store.SaveSnack(ctx, Snack{UserID: 100, RecordedAt: base.Add(2 * time.Hour), SatietyBefore: 5})
+	if err != nil {
+		t.Fatalf("SaveSnack s2: %v", err)
+	}
+	m3, err := store.SaveMeal(ctx, Meal{UserID: 100, RecordedAt: base.Add(3 * time.Hour), SatietyBefore: 3, SatietyAfter: 8})
+	if err != nil {
+		t.Fatalf("SaveMeal m3: %v", err)
+	}
+	s3, err := store.SaveSnack(ctx, Snack{UserID: 100, RecordedAt: base.Add(4 * time.Hour), SatietyBefore: 6})
+	if err != nil {
+		t.Fatalf("SaveSnack s3: %v", err)
+	}
+	m4, err := store.SaveMeal(ctx, Meal{UserID: 100, RecordedAt: base.Add(5 * time.Hour), SatietyBefore: 4, SatietyAfter: 9})
+	if err != nil {
+		t.Fatalf("SaveMeal m4: %v", err)
+	}
+	// Another user's records must not appear.
+	if _, err := store.SaveSnack(ctx, Snack{UserID: 200, RecordedAt: base.Add(6 * time.Hour), SatietyBefore: 5}); err != nil {
+		t.Fatalf("SaveSnack user 200: %v", err)
+	}
+
+	page1, total, err := store.ListRecentHistory(ctx, 100, 5, 0)
+	if err != nil {
+		t.Fatalf("ListRecentHistory page 1: %v", err)
+	}
+	if total != 7 || len(page1) != 5 {
+		t.Fatalf("page1 len=%d total=%d; want 5, 7", len(page1), total)
+	}
+
+	type wantKey struct {
+		kind RecordKind
+		id   int64
+	}
+	wantP1 := []wantKey{
+		{RecordKindMeal, m4},
+		{RecordKindSnack, s3},
+		{RecordKindMeal, m3},
+		{RecordKindMeal, m2},
+		{RecordKindSnack, s2},
+	}
+	for i, w := range wantP1 {
+		if page1[i].Kind != w.kind || page1[i].ID != w.id {
+			t.Fatalf("page1[%d] = (%s, %d), want (%s, %d)", i, page1[i].Kind, page1[i].ID, w.kind, w.id)
+		}
+	}
+
+	page2, total, err := store.ListRecentHistory(ctx, 100, 5, 5)
+	if err != nil {
+		t.Fatalf("ListRecentHistory page 2: %v", err)
+	}
+	if total != 7 || len(page2) != 2 {
+		t.Fatalf("page2 len=%d total=%d; want 2, 7", len(page2), total)
+	}
+	wantP2 := []wantKey{
+		{RecordKindSnack, s1},
+		{RecordKindMeal, m1},
+	}
+	for i, w := range wantP2 {
+		if page2[i].Kind != w.kind || page2[i].ID != w.id {
+			t.Fatalf("page2[%d] = (%s, %d), want (%s, %d)", i, page2[i].Kind, page2[i].ID, w.kind, w.id)
+		}
+	}
+
+	// Out-of-bounds offset returns empty slice with accurate total.
+	page3, total, err := store.ListRecentHistory(ctx, 100, 5, 10)
+	if err != nil || total != 7 || len(page3) != 0 {
+		t.Fatalf("page3 = len=%d total=%d err=%v; want 0, 7, nil", len(page3), total, err)
+	}
+}
+
+func TestSnacksDoNotAffectMealCountersOrLatestMeal(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	target := 4
+	mealID, err := store.SaveMeal(ctx, Meal{
+		UserID:            100,
+		RecordedAt:        base,
+		SatietyBefore:     3,
+		SatietyAfter:      8,
+		NextSatietyTarget: &target,
+	})
+	if err != nil {
+		t.Fatalf("SaveMeal: %v", err)
+	}
+	if _, err := store.SaveWeight(ctx, Weight{
+		UserID:     100,
+		RecordedAt: base.Add(-1 * time.Hour),
+		WeightKg:   70.0,
+	}); err != nil {
+		t.Fatalf("SaveWeight: %v", err)
+	}
+
+	// Save snacks after the meal and after the weight.
+	for i := 1; i <= 5; i++ {
+		if _, err := store.SaveSnack(ctx, Snack{
+			UserID:        100,
+			RecordedAt:    base.Add(time.Duration(i) * time.Hour),
+			SatietyBefore: 4,
+		}); err != nil {
+			t.Fatalf("SaveSnack #%d: %v", i, err)
+		}
+	}
+
+	if count, err := store.CountMeals(ctx, 100); err != nil || count != 1 {
+		t.Fatalf("CountMeals = %d, %v; want 1, nil", count, err)
+	}
+	if sinceWeight, err := store.CountMealsSinceLastWeight(ctx, 100); err != nil || sinceWeight != 1 {
+		t.Fatalf("CountMealsSinceLastWeight = %d, %v; want 1, nil", sinceWeight, err)
+	}
+	latest, err := store.LatestMeal(ctx, 100)
+	if err != nil || latest == nil || latest.ID != mealID || latest.NextSatietyTarget == nil || *latest.NextSatietyTarget != target {
+		t.Fatalf("LatestMeal = %+v, %v; want meal %d with target %d", latest, err, mealID, target)
+	}
+}
+

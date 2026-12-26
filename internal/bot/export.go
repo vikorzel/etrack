@@ -81,19 +81,26 @@ func (h *Handler) sendCSVExport(
 		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.exportDBError)
 		return
 	}
-	if len(meals) == 0 {
+	snacks, err := h.store.ListSnacks(ctx, userID, from, to)
+	if err != nil {
+		log.Printf("list snacks for user %d: %v", userID, err)
+		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.exportDBError)
+		return
+	}
+	total := len(meals) + len(snacks)
+	if total == 0 {
 		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.exportEmptyRange(displayPeriod))
 		return
 	}
 
-	csvBytes, err := export.BuildMealsCSV(meals, h.loc)
+	csvBytes, err := export.BuildMealsCSV(meals, snacks, h.loc)
 	if err != nil {
 		log.Printf("build csv for user %d: %v", userID, err)
 		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.exportBuildError)
 		return
 	}
 
-	caption := msgs.exportCaption(displayPeriod, len(meals))
+	caption := msgs.exportCaption(displayPeriod, total)
 	if _, err := s.SendDocument(ctx, &tgbot.SendDocumentParams{
 		ChatID: chatID,
 		Document: &models.InputFileUpload{

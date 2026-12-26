@@ -34,7 +34,7 @@ func (h *Handler) handleMealCallback(cc callbackContext, data string) {
 		h.cancelPendingMealCallback(cc, strings.TrimPrefix(data, "meal:pending:cancel:"))
 
 	case data == "meal:backdate:menu":
-		h.setAwaitingBackdateTime(cc.userID, false)
+		h.setAwaitingBackdateTime(cc.userID, "")
 		cc.answer("", false)
 		cc.updateMessage(cc.msgs.backdateChooseTime, backdateMenuKeyboard(cc.locale))
 
@@ -42,7 +42,7 @@ func (h *Handler) handleMealCallback(cc callbackContext, data string) {
 		h.backdateOffsetCallback(cc, strings.TrimPrefix(data, "meal:backdate:offset:"))
 
 	case data == "meal:backdate:custom":
-		h.setAwaitingBackdateTime(cc.userID, true)
+		h.setAwaitingBackdateTime(cc.userID, storage.RecordKindMeal)
 		cc.answer("", false)
 		cc.updateMessage(cc.msgs.backdateCustomPrompt, nil)
 
@@ -56,7 +56,7 @@ func (h *Handler) handleMealCallback(cc callbackContext, data string) {
 		h.saveBackdatedMealCallback(cc, strings.TrimPrefix(data, "meal:bd:after:"))
 
 	case data == "meal:back":
-		h.setAwaitingBackdateTime(cc.userID, false)
+		h.setAwaitingBackdateTime(cc.userID, "")
 		cc.answer("", false)
 		cc.updateMessage(cc.msgs.stepBeforeText, satietyBeforeKeyboard(cc.locale))
 
@@ -71,7 +71,7 @@ func (h *Handler) handleMealCallback(cc callbackContext, data string) {
 		h.saveNextTargetCallback(cc, strings.TrimPrefix(data, "meal:target:"))
 
 	case data == "meal:cancel":
-		h.setAwaitingBackdateTime(cc.userID, false)
+		h.setAwaitingBackdateTime(cc.userID, "")
 		cc.answer(cc.msgs.cbCancelled, false)
 		cc.updateMessage(cc.msgs.mealCancelledText, nil)
 
@@ -247,7 +247,7 @@ func (h *Handler) handleBackdateTimeInput(ctx context.Context, s Sender, chatID,
 		return
 	}
 
-	h.setAwaitingBackdateTime(userID, false)
+	h.setAwaitingBackdateTime(userID, "")
 	localTime := chosen.Format("02.01.2006 15:04")
 	if _, err := s.SendMessage(ctx, &tgbot.SendMessageParams{
 		ChatID:      chatID,

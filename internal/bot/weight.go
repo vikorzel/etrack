@@ -79,9 +79,14 @@ func (h *Handler) handleWeightInput(ctx context.Context, s Sender, chatID, userI
 	meals, mealsErr := h.store.ListMeals(ctx, userID, &monthStart, nil)
 	if mealsErr != nil {
 		log.Printf("list meals for weight report (user %d): %v", userID, mealsErr)
-	} else if statsReport := buildSatietyStatsReport(meals, localNow, msgs); statsReport != "" {
-		confirmation += "\n\n" + statsReport
-		hasRichStats = true
+	} else {
+		snacks, snacksErr := h.store.ListSnacks(ctx, userID, &monthStart, nil)
+		if snacksErr != nil {
+			log.Printf("list snacks for weight report (user %d): %v", userID, snacksErr)
+		} else if statsReport := buildSatietyStatsReport(meals, snacks, localNow, msgs); statsReport != "" {
+			confirmation += "\n\n" + statsReport
+			hasRichStats = true
+		}
 	}
 
 	if hasRichStats {

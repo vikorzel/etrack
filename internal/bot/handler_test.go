@@ -163,10 +163,11 @@ func TestStartShowsMainKeyboard(t *testing.T) {
 	if !ok {
 		t.Fatalf("ReplyMarkup type = %T, want *models.ReplyKeyboardMarkup", sender.sentMessages[0].ReplyMarkup)
 	}
-	if len(kb.Keyboard) != 2 || len(kb.Keyboard[0]) != 1 || len(kb.Keyboard[1]) != 2 {
+	if len(kb.Keyboard) != 2 || len(kb.Keyboard[0]) != 2 || len(kb.Keyboard[1]) != 2 {
 		t.Fatalf("unexpected keyboard shape: %+v", kb.Keyboard)
 	}
 	if kb.Keyboard[0][0].Text != enMessages.btnRecordMeal ||
+		kb.Keyboard[0][1].Text != enMessages.btnRecordSnack ||
 		kb.Keyboard[1][0].Text != enMessages.btnHistory ||
 		kb.Keyboard[1][1].Text != enMessages.btnExportCSV {
 		t.Fatalf("unexpected keyboard labels: %+v", kb.Keyboard)
@@ -355,8 +356,9 @@ func TestLocalizationRussianFlow(t *testing.T) {
 		t.Fatalf("ru welcome = %q, want %q", sender.sentMessages[0].Text, ruMessages.welcomeText)
 	}
 	kb := sender.sentMessages[0].ReplyMarkup.(*models.ReplyKeyboardMarkup)
-	if len(kb.Keyboard) != 2 || len(kb.Keyboard[0]) != 1 || len(kb.Keyboard[1]) != 2 ||
+	if len(kb.Keyboard) != 2 || len(kb.Keyboard[0]) != 2 || len(kb.Keyboard[1]) != 2 ||
 		kb.Keyboard[0][0].Text != ruMessages.btnRecordMeal ||
+		kb.Keyboard[0][1].Text != ruMessages.btnRecordSnack ||
 		kb.Keyboard[1][0].Text != ruMessages.btnHistory ||
 		kb.Keyboard[1][1].Text != ruMessages.btnExportCSV {
 		t.Fatalf("unexpected ru keyboard: %+v", kb.Keyboard)
@@ -1979,3 +1981,367 @@ func TestHistoryDeleteConfirmClampingIsolationAndRussian(t *testing.T) {
 		t.Fatalf("after deleting last meal = %q, want %q", txt, enMessages.historyEmpty)
 	}
 }
+
+func TestSnackLoggingFlowLocalesDedupAndCancel(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 11, 10, 30, 0, 0, time.UTC) // 12:30 UTC+2
+	h, store, sender := newTestHandler(t, fixedNow)
+	ctx := context.Background()
+
+	// Tap EN snack button as EN user -> shows 1-10 scale + backdate + cancel.
+	h.HandleUpdate(ctx, sender, msgUpdateLang(901, 901, "en", enMessages.btnRecordSnack))
+	if len(sender.sentMessages) != 1 || sender.sentMessages[0].Text != enMessages.snackBeforeText {
+		t.Fatalf("EN snack prompt = %+v", sender.sentMessages)
+	}
+	kb, ok := sender.sentMessages[0].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if !ok || len(kb.InlineKeyboard) != 3 || kb.InlineKeyboard[0][0].CallbackData != "snack:before:1" ||
+		kb.InlineKeyboard[2][0].CallbackData != "snack:backdate:menu" ||
+		kb.InlineKeyboard[2][1].CallbackData != "snack:cancel" {
+		t.Fatalf("unexpected snack inline keyboard: %+v", kb)
+	}
+
+	// Select rating 4 -> saves immediately with backdated=false and shows local time + rating.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("sn-1", 901, 901, "en", 11, "snack:before:4"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbSaved {
+		t.Fatalf("snack save cb = %q, want %q", got, enMessages.cbSaved)
+	}
+	lastEdit := sender.editedMsgs[len(sender.editedMsgs)-1]
+	if !strings.Contains(lastEdit.Text, "11.12.2026 12:30") || !strings.Contains(lastEdit.Text, "4/10") || lastEdit.ReplyMarkup != nil {
+		t.Fatalf("unexpected EN snack confirmation: %+v", lastEdit)
+	}
+
+	// Double-tap on same message ID stores only one snack and answers "Already saved".
+	h.HandleUpdate(ctx, sender, cbUpdateLang("sn-dup", 901, 901, "en", 11, "snack:before:4"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbAlreadySaved {
+		t.Fatalf("snack double-tap cb = %q, want %q", got, enMessages.cbAlreadySaved)
+	}
+
+	snacks, err := store.ListSnacks(ctx, 901, nil, nil)
+	if err != nil || len(snacks) != 1 || snacks[0].SatietyBefore != 4 || snacks[0].Backdated || !snacks[0].RecordedAt.Equal(fixedNow) {
+		t.Fatalf("saved EN snacks = %+v, err=%v", snacks, err)
+	}
+
+	// Cross-locale button (EN label from RU user) and /snack command in RU.
+	h.HandleUpdate(ctx, sender, msgUpdateLang(902, 902, "ru", enMessages.btnRecordSnack))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != ruMessages.snackBeforeText {
+		t.Fatalf("RU snack prompt from EN button = %q, want %q", got, ruMessages.snackBeforeText)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdateLang("sn-ru-cancel", 902, 902, "ru", 12, "snack:cancel"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != ruMessages.cbCancelled {
+		t.Fatalf("RU cancel cb = %q", got)
+	}
+	if got := sender.editedMsgs[len(sender.editedMsgs)-1].Text; got != ruMessages.snackCancelledText {
+		t.Fatalf("RU cancel edit = %q", got)
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(902, 902, "ru", "/snack"))
+	h.HandleUpdate(ctx, sender, cbUpdateLang("sn-ru-save", 902, 902, "ru", 13, "snack:before:6"))
+	if got := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(got, "Перекус записан (11.12.2026 12:30)") || !strings.Contains(got, "6/10") {
+		t.Fatalf("RU snack confirmation = %q", got)
+	}
+	snacksRU, err := store.ListSnacks(ctx, 902, nil, nil)
+	if err != nil || len(snacksRU) != 1 || snacksRU[0].SatietyBefore != 6 {
+		t.Fatalf("saved RU snacks = %+v, err=%v", snacksRU, err)
+	}
+}
+
+func TestSnackBackdatingPresetsAndCustomTime(t *testing.T) {
+	// 12:00 UTC+2
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	// Preset offset: open backdate menu, choose 1 h, select rating 3.
+	h.HandleUpdate(ctx, sender, cbUpdate("sbd-menu", 903, 903, 20, "snack:backdate:menu"))
+	h.HandleUpdate(ctx, sender, cbUpdate("sbd-1h", 903, 903, 20, "snack:backdate:offset:60"))
+	wantPresetTS := now.Add(-60 * time.Minute).Unix()
+	editKB := sender.editedMsgs[len(sender.editedMsgs)-1].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if editKB.InlineKeyboard[0][2].CallbackData != fmt.Sprintf("snack:bd:before:%d:3", wantPresetTS) {
+		t.Fatalf("unexpected backdated snack callback: %q", editKB.InlineKeyboard[0][2].CallbackData)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("sbd-save", 903, 903, 20, fmt.Sprintf("snack:bd:before:%d:3", wantPresetTS)))
+
+	// Double-tap on backdated snack message must not create duplicate.
+	h.HandleUpdate(ctx, sender, cbUpdate("sbd-dup", 903, 903, 20, fmt.Sprintf("snack:bd:before:%d:3", wantPresetTS)))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbAlreadySaved {
+		t.Fatalf("backdated snack double-tap cb = %q, want %q", got, enMessages.cbAlreadySaved)
+	}
+
+	// Custom time: malformed and future keep awaiting state; valid HH:MM sends snack scale and saves backdated=true.
+	h.HandleUpdate(ctx, sender, cbUpdate("sbd-custom", 903, 903, 21, "snack:backdate:custom"))
+	if kind, ok := h.getAwaitingBackdateTime(903); !ok || kind != storage.RecordKindSnack {
+		t.Fatalf("awaitingBackdateTime = (%q, %v), want (snack, true)", kind, ok)
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdate(903, 903, "invalid"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != enMessages.backdateTimeInvalid {
+		t.Fatalf("invalid time reply = %q", got)
+	}
+	if !h.isAwaitingBackdateTime(903) {
+		t.Fatal("expected awaitingBackdateTime to stay set on invalid input")
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdate(903, 903, "13:00"))
+	if got := sender.sentMessages[len(sender.sentMessages)-1].Text; got != enMessages.backdateTimeFuture {
+		t.Fatalf("future time reply = %q", got)
+	}
+	if !h.isAwaitingBackdateTime(903) {
+		t.Fatal("expected awaitingBackdateTime to stay set on future time")
+	}
+
+	// Valid time 09:45 local (07:45 UTC).
+	h.HandleUpdate(ctx, sender, msgUpdate(903, 903, "09:45"))
+	if h.isAwaitingBackdateTime(903) {
+		t.Fatal("expected awaitingBackdateTime to clear after valid time")
+	}
+	lastSent := sender.sentMessages[len(sender.sentMessages)-1]
+	wantCustomTime := time.Date(2026, 12, 11, 7, 45, 0, 0, time.UTC)
+	customKB := lastSent.ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if customKB.InlineKeyboard[0][4].CallbackData != fmt.Sprintf("snack:bd:before:%d:5", wantCustomTime.Unix()) {
+		t.Fatalf("unexpected custom snack callback: %q", customKB.InlineKeyboard[0][4].CallbackData)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("sbd-custom-save", 903, 903, 22, fmt.Sprintf("snack:bd:before:%d:5", wantCustomTime.Unix())))
+
+	snacks, err := store.ListSnacks(ctx, 903, nil, nil)
+	if err != nil || len(snacks) != 2 {
+		t.Fatalf("snacks = %+v, err=%v; want 2", snacks, err)
+	}
+	if !snacks[0].RecordedAt.Equal(wantCustomTime) || snacks[0].SatietyBefore != 5 || !snacks[0].Backdated {
+		t.Fatalf("custom backdated snack = %+v", snacks[0])
+	}
+	if !snacks[1].RecordedAt.Equal(now.Add(-60*time.Minute)) || snacks[1].SatietyBefore != 3 || !snacks[1].Backdated {
+		t.Fatalf("preset backdated snack = %+v", snacks[1])
+	}
+}
+
+func TestSnackDoesNotAffectPendingMealWeighInOrTarget(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandlerWithInterval(t, now, 2)
+	ctx := context.Background()
+
+	// Seed 21 meals so user 904 is above nextMealTargetMinRecords (20), and set target=4 on latest meal.
+	// Also record a weight right before the 21st meal so user is 1 meal short of weigh-in interval (2).
+	base := now.AddDate(0, 0, -10)
+	var lastMealID int64
+	for i := 0; i < 21; i++ {
+		if i == 20 {
+			if _, err := store.SaveWeight(ctx, storage.Weight{
+				UserID:     904,
+				RecordedAt: base.Add(time.Duration(i)*time.Hour - time.Minute),
+				WeightKg:   70.0,
+			}); err != nil {
+				t.Fatalf("SaveWeight: %v", err)
+			}
+		}
+		id, err := store.SaveMeal(ctx, storage.Meal{
+			UserID:        904,
+			RecordedAt:    base.Add(time.Duration(i) * time.Hour),
+			SatietyBefore: 3,
+			SatietyAfter:  8,
+		})
+		if err != nil {
+			t.Fatalf("SaveMeal %d: %v", i, err)
+		}
+		lastMealID = id
+	}
+	if err := store.SetMealNextTarget(ctx, 904, lastMealID, 4); err != nil {
+		t.Fatalf("SetMealNextTarget: %v", err)
+	}
+
+	// Start a pending meal.
+	h.HandleUpdate(ctx, sender, cbUpdate("pm-start", 904, 904, 30, "meal:before:3"))
+	pmBefore, err := store.GetPendingMeal(ctx, 904, 1)
+	if err != nil || pmBefore == nil || pmBefore.Status != storage.PendingStatusPending {
+		t.Fatalf("pending meal before snack = %+v, err=%v", pmBefore, err)
+	}
+
+	sentBefore := len(sender.sentMessages)
+
+	// Log a snack while meal is pending and user is 1 meal short of weigh-in and has a target.
+	h.HandleUpdate(ctx, sender, cbUpdate("sn-during", 904, 904, 31, "snack:before:5"))
+
+	// Confirmation must have no weigh-in button, no target comparison, and no follow-up target prompt message.
+	snackEdit := sender.editedMsgs[len(sender.editedMsgs)-1]
+	if snackEdit.ReplyMarkup != nil {
+		t.Fatalf("snack confirmation must not have weigh-in or other markup: %+v", snackEdit.ReplyMarkup)
+	}
+	if strings.Contains(snackEdit.Text, "Prediction") || strings.Contains(snackEdit.Text, "planned") {
+		t.Fatalf("snack confirmation must not include target comparison: %q", snackEdit.Text)
+	}
+	if len(sender.sentMessages) != sentBefore {
+		t.Fatalf("snack must not trigger follow-up target prompt, got %d new messages", len(sender.sentMessages)-sentBefore)
+	}
+
+	// Pending meal stays pending with identical RemindAt.
+	pmAfter, err := store.GetPendingMeal(ctx, 904, 1)
+	if err != nil || pmAfter == nil || pmAfter.Status != storage.PendingStatusPending || !pmAfter.RemindAt.Equal(pmBefore.RemindAt) {
+		t.Fatalf("pending meal changed by snack: before=%+v after=%+v", pmBefore, pmAfter)
+	}
+
+	// Meal count since last weight is still 1 (unchanged).
+	sinceWeight, err := store.CountMealsSinceLastWeight(ctx, 904)
+	if err != nil || sinceWeight != 1 {
+		t.Fatalf("CountMealsSinceLastWeight = %d, %v; want 1", sinceWeight, err)
+	}
+
+	// Completing the pending meal still compares against the previous meal's target (4).
+	h.HandleUpdate(ctx, sender, cbUpdate("pm-done", 904, 904, 30, "meal:pending:after:1:8"))
+	mealEdit := sender.editedMsgs[len(sender.editedMsgs)-1]
+	if !strings.Contains(mealEdit.Text, "planned 4/10, actual 3/10") {
+		t.Fatalf("next meal should still compare against target 4: %q", mealEdit.Text)
+	}
+}
+
+func TestHistorySnackFlowOverlappingIDsStaleAndIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC) // 12:00 UTC+2
+	h, store, sender := newTestHandler(t, now)
+	ctx := context.Background()
+
+	// Create 1 meal (ID=1) and 1 snack (ID=1) for user 905 so their IDs overlap!
+	mealTime := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	snackTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	mealID, err := store.SaveMeal(ctx, storage.Meal{
+		UserID:        905,
+		RecordedAt:    mealTime,
+		SatietyBefore: 3,
+		SatietyAfter:  8,
+	})
+	if err != nil {
+		t.Fatalf("SaveMeal: %v", err)
+	}
+	snackID, err := store.SaveSnack(ctx, storage.Snack{
+		UserID:        905,
+		RecordedAt:    snackTime,
+		SatietyBefore: 4,
+		Backdated:     true,
+	})
+	if err != nil {
+		t.Fatalf("SaveSnack: %v", err)
+	}
+	if mealID != snackID {
+		t.Fatalf("expected overlapping IDs: mealID=%d snackID=%d", mealID, snackID)
+	}
+
+	// Open /history -> shows snack first with 🍪 and only satiety before, then meal, total=2.
+	h.HandleUpdate(ctx, sender, msgUpdate(905, 905, "/history"))
+	listMsg := sender.sentMessages[len(sender.sentMessages)-1]
+	if !strings.Contains(listMsg.Text, "total: 2") {
+		t.Fatalf("history header = %q", listMsg.Text)
+	}
+	kb := listMsg.ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if !strings.HasPrefix(kb.InlineKeyboard[0][0].Text, "🍪 ") ||
+		strings.Contains(kb.InlineKeyboard[0][0].Text, "→") ||
+		kb.InlineKeyboard[0][0].CallbackData != fmt.Sprintf("history:snack:view:%d:0", snackID) {
+		t.Fatalf("unexpected snack history button: %+v", kb.InlineKeyboard[0][0])
+	}
+	if kb.InlineKeyboard[1][0].CallbackData != fmt.Sprintf("history:view:%d:0", mealID) {
+		t.Fatalf("unexpected meal history button: %+v", kb.InlineKeyboard[1][0])
+	}
+
+	// Open snack detail -> shows time, satiety before, backdated=yes; no satiety after, delta, or target.
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-view", 905, 905, 40, fmt.Sprintf("history:snack:view:%d:0", snackID)))
+	detailTxt := sender.editedMsgs[len(sender.editedMsgs)-1].Text
+	if !strings.Contains(detailTxt, "10.12.2026 14:00") || !strings.Contains(detailTxt, "Satiety before: 4/10") || !strings.Contains(detailTxt, "Backdated: yes") {
+		t.Fatalf("unexpected snack detail: %q", detailTxt)
+	}
+	if strings.Contains(detailTxt, "Satiety after") || strings.Contains(detailTxt, "Change:") || strings.Contains(detailTxt, "target") {
+		t.Fatalf("snack detail must not show after/delta/target: %q", detailTxt)
+	}
+
+	// Edit snack satiety before to 6 -> meal with same ID must remain untouched.
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-eb", 905, 905, 40, fmt.Sprintf("history:snack:edit:before:%d:0", snackID)))
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-sb", 905, 905, 40, fmt.Sprintf("history:snack:set:before:%d:0:6", snackID)))
+	if got := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(got, "Satiety before: 6/10") {
+		t.Fatalf("snack detail after edit before = %q", got)
+	}
+
+	// Edit snack time via HH:MM (15:15 keeps 10.12.2026 -> 13:15 UTC).
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-et", 905, 905, 40, fmt.Sprintf("history:snack:edit:time:%d:0", snackID)))
+	h.HandleUpdate(ctx, sender, msgUpdate(905, 905, "15:15"))
+	updatedSnack, _ := store.GetSnack(ctx, 905, snackID)
+	wantNewTime := time.Date(2026, 12, 10, 13, 15, 0, 0, time.UTC)
+	if updatedSnack == nil || !updatedSnack.RecordedAt.Equal(wantNewTime) || updatedSnack.SatietyBefore != 6 {
+		t.Fatalf("snack after edits = %+v", updatedSnack)
+	}
+
+	// Cross-user and stale snack access return cbSnackNotFound and leave snack intact.
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-x-view", 906, 906, 41, fmt.Sprintf("history:snack:view:%d:0", snackID)))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbSnackNotFound {
+		t.Fatalf("cross-user snack view cb = %q, want %q", got, enMessages.cbSnackNotFound)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-x-del", 906, 906, 41, fmt.Sprintf("history:snack:delconfirm:%d:0", snackID)))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbSnackNotFound {
+		t.Fatalf("cross-user snack delete cb = %q, want %q", got, enMessages.cbSnackNotFound)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-stale", 905, 905, 40, "history:snack:view:9999:0"))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbSnackNotFound {
+		t.Fatalf("stale snack view cb = %q, want %q", got, enMessages.cbSnackNotFound)
+	}
+
+	// Delete snack with confirmation -> snack removed, meal with same ID remains intact!
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-del", 905, 905, 40, fmt.Sprintf("history:snack:del:%d:0", snackID)))
+	if got := sender.editedMsgs[len(sender.editedMsgs)-1].Text; !strings.Contains(got, "Delete this snack record") {
+		t.Fatalf("snack delete confirm prompt = %q", got)
+	}
+	h.HandleUpdate(ctx, sender, cbUpdate("hs-delok", 905, 905, 40, fmt.Sprintf("history:snack:delconfirm:%d:0", snackID)))
+	if got := sender.callbacks[len(sender.callbacks)-1].Text; got != enMessages.cbDeleted {
+		t.Fatalf("snack delete cb = %q, want %q", got, enMessages.cbDeleted)
+	}
+	if s, _ := store.GetSnack(ctx, 905, snackID); s != nil {
+		t.Fatalf("deleted snack still exists: %+v", s)
+	}
+	mealStill, _ := store.GetMeal(ctx, 905, mealID)
+	if mealStill == nil || mealStill.SatietyBefore != 3 || mealStill.SatietyAfter != 8 || !mealStill.RecordedAt.Equal(mealTime) {
+		t.Fatalf("meal with overlapping ID was modified by snack operations: %+v", mealStill)
+	}
+}
+
+func TestStatsWeighInAndCSVExportWithSnacks(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	h, store, sender := newTestHandlerWithInterval(t, now, 1)
+	ctx := context.Background()
+
+	// User 907: only snacks (no meals) -> /stats, weigh-in, and CSV export all succeed.
+	if _, err := store.SaveSnack(ctx, storage.Snack{
+		UserID:        907,
+		RecordedAt:    now.AddDate(0, 0, -1),
+		SatietyBefore: 4,
+	}); err != nil {
+		t.Fatalf("SaveSnack 907: %v", err)
+	}
+
+	h.HandleUpdate(ctx, sender, msgUpdateLang(907, 907, "en", "/stats"))
+	if len(sender.sentRichMessages) != 1 {
+		t.Fatalf("expected rich message for snack-only /stats, got %d", len(sender.sentRichMessages))
+	}
+	statsMD := sender.sentRichMessages[0].RichMessage.Markdown
+	if !strings.Contains(statsMD, "| Period | Meals | Snacks | Before (med.) | After (med.) |") ||
+		!strings.Contains(statsMD, "| Last 7 days | 0 | 1 | — | — |") {
+		t.Fatalf("unexpected snack-only /stats markdown:\n%s", statsMD)
+	}
+
+	// Weigh-in report for user 907 includes 5-column satiety table.
+	h.HandleUpdate(ctx, sender, cbUpdateLang("w907", 907, 907, "ru", 50, "weight:start"))
+	h.HandleUpdate(ctx, sender, msgUpdateLang(907, 907, "ru", "71.5"))
+	if len(sender.sentRichMessages) != 2 {
+		t.Fatalf("expected rich message for weigh-in with snacks, got %d", len(sender.sentRichMessages))
+	}
+	weightMD := sender.sentRichMessages[1].RichMessage.Markdown
+	if !strings.Contains(weightMD, "| Период | Приёмов | Перекусы | До еды (мед.) | После еды (мед.) |") ||
+		!strings.Contains(weightMD, "| За 7 дней | 0 | 1 | — | — |") {
+		t.Fatalf("unexpected RU weigh-in stats with snacks:\n%s", weightMD)
+	}
+
+	// CSV export for snack-only period sends CSV instead of empty message.
+	h.HandleUpdate(ctx, sender, cbUpdate("exp-907", 907, 907, 51, "export:7d"))
+	if len(sender.documents) != 1 {
+		t.Fatalf("expected CSV document for snack-only export, got %d", len(sender.documents))
+	}
+	rows, err := csv.NewReader(strings.NewReader(sender.documents[0].content)).ReadAll()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("snack-only CSV rows = %v, err=%v", rows, err)
+	}
+	if rows[0][9] != "type" || rows[1][9] != "snack" || rows[1][5] != "" || rows[1][6] != "" || rows[1][7] != "" {
+		t.Fatalf("unexpected snack-only CSV content: %v", rows)
+	}
+}
+

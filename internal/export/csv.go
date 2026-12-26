@@ -2,10 +2,12 @@ package export
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/csv"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,43 +41,93 @@ func (e *InvalidDateError) Unwrap() []error {
 	return []error{e.Sentinel, e.Err}
 }
 
-// BuildMealsCSV formats meal records as UTF-8 CSV using loc for date/time display.
-func BuildMealsCSV(meals []storage.Meal, loc *time.Location) ([]byte, error) {
+type csvRecord struct {
+	recordType    string
+	id            int64
+	recordedAt    time.Time
+	satietyBefore int
+	satietyAfter  *int
+	finishedAt    *time.Time
+	backdated     bool
+}
+
+// BuildMealsCSV formats meal and snack records as UTF-8 CSV sorted by recorded_at using loc for date/time display.
+func BuildMealsCSV(meals []storage.Meal, snacks []storage.Snack, loc *time.Location) ([]byte, error) {
 	if loc == nil {
 		loc = time.UTC
 	}
 
+	records := make([]csvRecord, 0, len(meals)+len(snacks))
+	for _, m := range meals {
+		after := m.SatietyAfter
+		records = append(records, csvRecord{
+			recordType:    "meal",
+			id:            m.ID,
+			recordedAt:    m.RecordedAt,
+			satietyBefore: m.SatietyBefore,
+			satietyAfter:  &after,
+			finishedAt:    m.FinishedAt,
+			backdated:     m.Backdated,
+		})
+	}
+	for _, sn := range snacks {
+		records = append(records, csvRecord{
+			recordType:    "snack",
+			id:            sn.ID,
+			recordedAt:    sn.RecordedAt,
+			satietyBefore: sn.SatietyBefore,
+			backdated:     sn.Backdated,
+		})
+	}
+
+	slices.SortFunc(records, func(a, b csvRecord) int {
+		if c := a.recordedAt.Compare(b.recordedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.recordType, b.recordType); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 
-	header := []string{"id", "date", "time", "recorded_at", "satiety_before", "satiety_after", "delta", "finished_at", "backdated"}
+	header := []string{"id", "date", "time", "recorded_at", "satiety_before", "satiety_after", "delta", "finished_at", "backdated", "type"}
 	if err := w.Write(header); err != nil {
 		return nil, fmt.Errorf("write csv header: %w", err)
 	}
 
-	for _, m := range meals {
-		t := m.RecordedAt.In(loc)
+	for _, rec := range records {
+		t := rec.recordedAt.In(loc)
+		satietyAfter := ""
+		delta := ""
+		if rec.satietyAfter != nil {
+			satietyAfter = strconv.Itoa(*rec.satietyAfter)
+			delta = strconv.Itoa(*rec.satietyAfter - rec.satietyBefore)
+		}
 		finishedAt := ""
-		if m.FinishedAt != nil && !m.FinishedAt.IsZero() {
-			finishedAt = m.FinishedAt.In(loc).Format(time.RFC3339)
+		if rec.finishedAt != nil && !rec.finishedAt.IsZero() {
+			finishedAt = rec.finishedAt.In(loc).Format(time.RFC3339)
 		}
 		backdated := "0"
-		if m.Backdated {
+		if rec.backdated {
 			backdated = "1"
 		}
 		row := []string{
-			strconv.FormatInt(m.ID, 10),
+			strconv.FormatInt(rec.id, 10),
 			t.Format("2006-01-02"),
 			t.Format("15:04:05"),
 			t.Format(time.RFC3339),
-			strconv.Itoa(m.SatietyBefore),
-			strconv.Itoa(m.SatietyAfter),
-			strconv.Itoa(m.SatietyAfter - m.SatietyBefore),
+			strconv.Itoa(rec.satietyBefore),
+			satietyAfter,
+			delta,
 			finishedAt,
 			backdated,
+			rec.recordType,
 		}
 		if err := w.Write(row); err != nil {
-			return nil, fmt.Errorf("write csv row %d: %w", m.ID, err)
+			return nil, fmt.Errorf("write csv row %s:%d: %w", rec.recordType, rec.id, err)
 		}
 	}
 

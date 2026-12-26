@@ -13,11 +13,16 @@ import (
 )
 
 type satietyWindowStats struct {
-	count        int
+	mealCount    int
+	snackCount   int
 	avgBefore    float64
 	avgAfter     float64
 	medianBefore float64
 	medianAfter  float64
+}
+
+func (w satietyWindowStats) hasRecords() bool {
+	return w.mealCount > 0 || w.snackCount > 0
 }
 
 type satietyStats struct {
@@ -37,8 +42,14 @@ func (h *Handler) handleStatsCommand(ctx context.Context, s Sender, chatID, user
 		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.statsDBError)
 		return
 	}
+	snacks, err := h.store.ListSnacks(ctx, userID, &monthStart, nil)
+	if err != nil {
+		log.Printf("list snacks for stats (user %d): %v", userID, err)
+		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.statsDBError)
+		return
+	}
 
-	report := buildSatietyStatsReport(meals, localNow, msgs)
+	report := buildSatietyStatsReport(meals, snacks, localNow, msgs)
 	if report == "" {
 		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.statsEmpty)
 		return
@@ -46,7 +57,7 @@ func (h *Handler) handleStatsCommand(ctx context.Context, s Sender, chatID, user
 	h.sendRichMarkdownWithMainMenu(ctx, s, chatID, locale, report)
 }
 
-func computeSatietyStats(meals []storage.Meal, localNow time.Time) satietyStats {
+func computeSatietyStats(meals []storage.Meal, snacks []storage.Snack, localNow time.Time) satietyStats {
 	weekStart := localNow.AddDate(0, 0, -7)
 	prevWeekStart := localNow.AddDate(0, 0, -14)
 	monthStart := localNow.AddDate(0, 0, -30)
@@ -55,6 +66,9 @@ func computeSatietyStats(meals []storage.Meal, localNow time.Time) satietyStats 
 		currBefore, currAfter []int
 		prevBefore, prevAfter []int
 		monBefore, monAfter   []int
+		currSnacks            int
+		prevSnacks            int
+		monSnacks             int
 	)
 
 	for _, m := range meals {
@@ -73,17 +87,30 @@ func computeSatietyStats(meals []storage.Meal, localNow time.Time) satietyStats 
 		}
 	}
 
+	for _, sn := range snacks {
+		if sn.RecordedAt.Before(monthStart) || sn.RecordedAt.After(localNow) {
+			continue
+		}
+		monSnacks++
+
+		if !sn.RecordedAt.Before(weekStart) {
+			currSnacks++
+		} else if !sn.RecordedAt.Before(prevWeekStart) {
+			prevSnacks++
+		}
+	}
+
 	return satietyStats{
-		currentWeek: buildWindowStats(currBefore, currAfter),
-		prevWeek:    buildWindowStats(prevBefore, prevAfter),
-		month:       buildWindowStats(monBefore, monAfter),
+		currentWeek: buildWindowStats(currBefore, currAfter, currSnacks),
+		prevWeek:    buildWindowStats(prevBefore, prevAfter, prevSnacks),
+		month:       buildWindowStats(monBefore, monAfter, monSnacks),
 	}
 }
 
-func buildWindowStats(before, after []int) satietyWindowStats {
+func buildWindowStats(before, after []int, snackCount int) satietyWindowStats {
 	n := len(before)
 	if n == 0 {
-		return satietyWindowStats{}
+		return satietyWindowStats{snackCount: snackCount}
 	}
 	var sumBefore, sumAfter int
 	for i := range n {
@@ -91,7 +118,8 @@ func buildWindowStats(before, after []int) satietyWindowStats {
 		sumAfter += after[i]
 	}
 	return satietyWindowStats{
-		count:        n,
+		mealCount:    n,
+		snackCount:   snackCount,
 		avgBefore:    float64(sumBefore) / float64(n),
 		avgAfter:     float64(sumAfter) / float64(n),
 		medianBefore: computeMedianInt(before),
@@ -113,33 +141,48 @@ func computeMedianInt(values []int) float64 {
 	return float64(sorted[mid-1]+sorted[mid]) / 2.0
 }
 
-func buildSatietyStatsReport(meals []storage.Meal, localNow time.Time, msgs localeMessages) string {
-	stats := computeSatietyStats(meals, localNow)
-	if stats.month.count == 0 {
+func buildSatietyStatsReport(meals []storage.Meal, snacks []storage.Snack, localNow time.Time, msgs localeMessages) string {
+	stats := computeSatietyStats(meals, snacks, localNow)
+	if !stats.month.hasRecords() {
 		return ""
 	}
 
+	showSnacks := stats.month.snackCount > 0
+
 	formatRow := func(period string, w satietyWindowStats) string {
-		beforeCell := fmt.Sprintf("%s (%s)", formatSatietyValue(w.avgBefore), formatSatietyValue(w.medianBefore))
-		afterCell := fmt.Sprintf("%s (%s)", formatSatietyValue(w.avgAfter), formatSatietyValue(w.medianAfter))
-		return fmt.Sprintf("| %s | %d | %s | %s |", period, w.count, beforeCell, afterCell)
+		beforeCell := "—"
+		afterCell := "—"
+		if w.mealCount > 0 {
+			beforeCell = fmt.Sprintf("%s (%s)", formatSatietyValue(w.avgBefore), formatSatietyValue(w.medianBefore))
+			afterCell = fmt.Sprintf("%s (%s)", formatSatietyValue(w.avgAfter), formatSatietyValue(w.medianAfter))
+		}
+		if showSnacks {
+			return fmt.Sprintf("| %s | %d | %d | %s | %s |", period, w.mealCount, w.snackCount, beforeCell, afterCell)
+		}
+		return fmt.Sprintf("| %s | %d | %s | %s |", period, w.mealCount, beforeCell, afterCell)
 	}
 
 	var lines []string
-	if stats.currentWeek.count == 0 {
+	if !stats.currentWeek.hasRecords() {
 		lines = append(lines, msgs.statsNoRecentWeekNote, "")
 	}
 
-	lines = append(lines,
-		msgs.statsHeader,
-		"",
-		fmt.Sprintf("| %s | %s | %s | %s |", msgs.statsColPeriod, msgs.statsColMeals, msgs.statsColBefore, msgs.statsColAfter),
-		"| --- | ---: | ---: | ---: |",
-	)
+	lines = append(lines, msgs.statsHeader, "")
+	if showSnacks {
+		lines = append(lines,
+			fmt.Sprintf("| %s | %s | %s | %s | %s |", msgs.statsColPeriod, msgs.statsColMeals, msgs.statsColSnacks, msgs.statsColBefore, msgs.statsColAfter),
+			"| --- | ---: | ---: | ---: | ---: |",
+		)
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("| %s | %s | %s | %s |", msgs.statsColPeriod, msgs.statsColMeals, msgs.statsColBefore, msgs.statsColAfter),
+			"| --- | ---: | ---: | ---: |",
+		)
+	}
 
-	if stats.currentWeek.count > 0 {
+	if stats.currentWeek.hasRecords() {
 		lines = append(lines, formatRow(msgs.statsPeriod7d, stats.currentWeek))
-		if stats.prevWeek.count > 0 {
+		if stats.prevWeek.hasRecords() {
 			lines = append(lines, formatRow(msgs.statsPeriodPrevWeek, stats.prevWeek))
 		}
 	}

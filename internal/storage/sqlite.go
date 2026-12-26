@@ -25,12 +25,22 @@ const (
 var (
 	// ErrMealNotFound is returned when a meal record does not exist for the user.
 	ErrMealNotFound = errors.New("meal not found")
+	// ErrSnackNotFound is returned when a snack record does not exist for the user.
+	ErrSnackNotFound = errors.New("snack not found")
 	// ErrPendingMealNotFound is returned when a pending meal does not exist for the user.
 	ErrPendingMealNotFound = errors.New("pending meal not found")
 	// ErrPendingMealAlreadyCompleted is returned when attempting to complete an already completed pending meal.
 	ErrPendingMealAlreadyCompleted = errors.New("pending meal already completed")
 	// ErrPendingMealExpired is returned when a pending meal is expired or superseded.
 	ErrPendingMealExpired = errors.New("pending meal expired")
+)
+
+// RecordKind distinguishes meal and snack entries in combined history queries.
+type RecordKind string
+
+const (
+	RecordKindMeal  RecordKind = "meal"
+	RecordKindSnack RecordKind = "snack"
 )
 
 // Meal represents one logged meal satiety measurement.
@@ -43,6 +53,26 @@ type Meal struct {
 	SatietyBefore     int
 	SatietyAfter      int
 	NextSatietyTarget *int
+}
+
+// Snack represents one logged snack satiety measurement.
+type Snack struct {
+	ID            int64
+	UserID        int64
+	RecordedAt    time.Time
+	SatietyBefore int
+	Backdated     bool
+}
+
+// HistoryEntry represents one meal or snack row returned in unified history queries.
+type HistoryEntry struct {
+	Kind          RecordKind
+	ID            int64
+	UserID        int64
+	RecordedAt    time.Time
+	SatietyBefore int
+	SatietyAfter  int
+	Backdated     bool
 }
 
 // PendingMeal represents an in-progress meal awaiting a post-meal satiety rating.
@@ -131,6 +161,12 @@ func migrateSchema(db *sql.DB) error {
 		if err := migrateToV2(db); err != nil {
 			return fmt.Errorf("migrate to v2: %w", err)
 		}
+		version = 2
+	}
+	if version < 3 {
+		if err := migrateToV3(db); err != nil {
+			return fmt.Errorf("migrate to v3: %w", err)
+		}
 	}
 	return nil
 }
@@ -206,6 +242,32 @@ CREATE INDEX IF NOT EXISTS idx_pending_meals_status_remind ON pending_meals(stat
 	}
 	if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
 		return fmt.Errorf("set user_version=2: %w", err)
+	}
+	return tx.Commit()
+}
+
+func migrateToV3(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin v3 tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const snacksSchema = `
+CREATE TABLE IF NOT EXISTS snacks (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL,
+	recorded_at INTEGER NOT NULL,
+	satiety_before INTEGER NOT NULL CHECK(satiety_before BETWEEN 1 AND 10),
+	backdated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_snacks_user_time ON snacks(user_id, recorded_at);`
+
+	if _, err := tx.Exec(snacksSchema); err != nil {
+		return fmt.Errorf("create snacks table: %w", err)
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 3`); err != nil {
+		return fmt.Errorf("set user_version=3: %w", err)
 	}
 	return tx.Commit()
 }
@@ -1042,3 +1104,251 @@ func (s *SQLiteStore) CompletePendingMeal(
 	}
 	return mealID, time.Unix(startedAtUnix, 0).UTC(), before, nil
 }
+
+// SaveSnack validates and inserts a snack record, returning its generated row ID.
+func (s *SQLiteStore) SaveSnack(ctx context.Context, snack Snack) (int64, error) {
+	if snack.UserID == 0 {
+		return 0, errors.New("user_id must be non-zero")
+	}
+	if snack.SatietyBefore < 1 || snack.SatietyBefore > 10 {
+		return 0, fmt.Errorf("satiety_before %d out of range [1, 10]", snack.SatietyBefore)
+	}
+	if snack.RecordedAt.IsZero() {
+		snack.RecordedAt = time.Now().UTC()
+	}
+
+	backdated := 0
+	if snack.Backdated {
+		backdated = 1
+	}
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO snacks (user_id, recorded_at, satiety_before, backdated) VALUES (?, ?, ?, ?)`,
+		snack.UserID,
+		snack.RecordedAt.UTC().Unix(),
+		snack.SatietyBefore,
+		backdated,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("insert snack: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("read snack last insert id: %w", err)
+	}
+	return id, nil
+}
+
+// GetSnack returns a single snack record by ID and userID, or nil if not found.
+func (s *SQLiteStore) GetSnack(ctx context.Context, userID, snackID int64) (*Snack, error) {
+	if userID == 0 {
+		return nil, errors.New("user_id must be non-zero")
+	}
+	if snackID <= 0 {
+		return nil, fmt.Errorf("snack_id %d must be positive", snackID)
+	}
+
+	var (
+		sn        Snack
+		ts        int64
+		backdated int
+	)
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, user_id, recorded_at, satiety_before, backdated FROM snacks WHERE id = ? AND user_id = ?`,
+		snackID,
+		userID,
+	).Scan(&sn.ID, &sn.UserID, &ts, &sn.SatietyBefore, &backdated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query snack: %w", err)
+	}
+	sn.RecordedAt = time.Unix(ts, 0).UTC()
+	sn.Backdated = backdated != 0
+	return &sn, nil
+}
+
+// ListSnacks returns all snacks for userID within the half-open interval [from, to), ordered chronologically.
+// Passing nil for from or to leaves that bound open.
+func (s *SQLiteStore) ListSnacks(ctx context.Context, userID int64, from, to *time.Time) ([]Snack, error) {
+	if userID == 0 {
+		return nil, errors.New("user_id must be non-zero")
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT id, user_id, recorded_at, satiety_before, backdated FROM snacks WHERE user_id = ?`)
+	args := []any{userID}
+
+	if from != nil {
+		b.WriteString(` AND recorded_at >= ?`)
+		args = append(args, from.UTC().Unix())
+	}
+	if to != nil {
+		b.WriteString(` AND recorded_at < ?`)
+		args = append(args, to.UTC().Unix())
+	}
+	b.WriteString(` ORDER BY recorded_at ASC, id ASC`)
+
+	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("query snacks: %w", err)
+	}
+	defer rows.Close()
+
+	var snacks []Snack
+	for rows.Next() {
+		var (
+			sn        Snack
+			ts        int64
+			backdated int
+		)
+		if err := rows.Scan(&sn.ID, &sn.UserID, &ts, &sn.SatietyBefore, &backdated); err != nil {
+			return nil, fmt.Errorf("scan snack row: %w", err)
+		}
+		sn.RecordedAt = time.Unix(ts, 0).UTC()
+		sn.Backdated = backdated != 0
+		snacks = append(snacks, sn)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate snack rows: %w", err)
+	}
+	return snacks, nil
+}
+
+// UpdateSnack updates recorded_at and satiety_before for an existing snack owned by snack.UserID.
+// The backdated flag is preserved unchanged.
+func (s *SQLiteStore) UpdateSnack(ctx context.Context, snack Snack) error {
+	if snack.UserID == 0 {
+		return errors.New("user_id must be non-zero")
+	}
+	if snack.ID <= 0 {
+		return fmt.Errorf("snack_id %d must be positive", snack.ID)
+	}
+	if snack.RecordedAt.IsZero() {
+		return errors.New("recorded_at must not be zero")
+	}
+	if snack.SatietyBefore < 1 || snack.SatietyBefore > 10 {
+		return fmt.Errorf("satiety_before %d out of range [1, 10]", snack.SatietyBefore)
+	}
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE snacks SET recorded_at = ?, satiety_before = ? WHERE id = ? AND user_id = ?`,
+		snack.RecordedAt.UTC().Unix(),
+		snack.SatietyBefore,
+		snack.ID,
+		snack.UserID,
+	)
+	if err != nil {
+		return fmt.Errorf("update snack: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read updated snack rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrSnackNotFound
+	}
+	return nil
+}
+
+// DeleteSnack permanently deletes a snack record owned by userID.
+func (s *SQLiteStore) DeleteSnack(ctx context.Context, userID, snackID int64) error {
+	if userID == 0 {
+		return errors.New("user_id must be non-zero")
+	}
+	if snackID <= 0 {
+		return fmt.Errorf("snack_id %d must be positive", snackID)
+	}
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`DELETE FROM snacks WHERE id = ? AND user_id = ?`,
+		snackID,
+		userID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete snack: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read deleted snack rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrSnackNotFound
+	}
+	return nil
+}
+
+// ListRecentHistory returns a page of combined meal and snack records for userID ordered newest-first
+// (recorded_at DESC, kind ASC, id DESC) along with the combined total count.
+func (s *SQLiteStore) ListRecentHistory(ctx context.Context, userID int64, limit, offset int) ([]HistoryEntry, int, error) {
+	if userID == 0 {
+		return nil, 0, errors.New("user_id must be non-zero")
+	}
+	if limit <= 0 {
+		return nil, 0, fmt.Errorf("limit %d must be positive", limit)
+	}
+	if offset < 0 {
+		return nil, 0, fmt.Errorf("offset %d must be non-negative", offset)
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(
+		ctx,
+		`SELECT (SELECT COUNT(*) FROM meals WHERE user_id = ?) + (SELECT COUNT(*) FROM snacks WHERE user_id = ?)`,
+		userID,
+		userID,
+	).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count history entries: %w", err)
+	}
+	if total == 0 || offset >= total {
+		return nil, total, nil
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT 'meal' AS kind, id, user_id, recorded_at, satiety_before, satiety_after, backdated
+		 FROM meals
+		 WHERE user_id = ?
+		 UNION ALL
+		 SELECT 'snack' AS kind, id, user_id, recorded_at, satiety_before, 0 AS satiety_after, backdated
+		 FROM snacks
+		 WHERE user_id = ?
+		 ORDER BY recorded_at DESC, kind ASC, id DESC
+		 LIMIT ? OFFSET ?`,
+		userID,
+		userID,
+		limit,
+		offset,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query recent history: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []HistoryEntry
+	for rows.Next() {
+		var (
+			e         HistoryEntry
+			kind      string
+			ts        int64
+			backdated int
+		)
+		if err := rows.Scan(&kind, &e.ID, &e.UserID, &ts, &e.SatietyBefore, &e.SatietyAfter, &backdated); err != nil {
+			return nil, 0, fmt.Errorf("scan recent history row: %w", err)
+		}
+		e.Kind = RecordKind(kind)
+		e.RecordedAt = time.Unix(ts, 0).UTC()
+		e.Backdated = backdated != 0
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate recent history rows: %w", err)
+	}
+	return entries, total, nil
+}
+

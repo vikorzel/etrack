@@ -33,9 +33,10 @@ func resolveLocale(languageCode string) Locale {
 }
 
 type localeMessages struct {
-	btnRecordMeal string
-	btnHistory    string
-	btnExportCSV  string
+	btnRecordMeal  string
+	btnRecordSnack string
+	btnHistory     string
+	btnExportCSV   string
 
 	btnCancel         string
 	btnBack           string
@@ -78,6 +79,13 @@ type localeMessages struct {
 	mealSavedConfirmation  func(localTime string, before, after int, delta string) string
 	mealCancelledText      string
 
+	snackBeforeText         string
+	snackBackdateChooseTime string
+	snackBackdateCustomPrompt string
+	snackBackdateBeforeText func(localTime string) string
+	snackSavedConfirmation  func(localTime string, before int) string
+	snackCancelledText      string
+
 	nextTargetPrompt     string
 	nextTargetSaved      func(target int) string
 	nextTargetSkipped    string
@@ -99,6 +107,7 @@ type localeMessages struct {
 	statsHeader           string
 	statsColPeriod        string
 	statsColMeals         string
+	statsColSnacks        string
 	statsColBefore        string
 	statsColAfter         string
 	statsPeriod7d         string
@@ -113,6 +122,7 @@ type localeMessages struct {
 	cbAlreadySaved  string
 	cbMealExpired   string
 	cbMealNotFound  string
+	cbSnackNotFound string
 	cbSaveError     string
 	cbSaved         string
 	cbDeleted       string
@@ -120,18 +130,23 @@ type localeMessages struct {
 	cbSkipped       string
 	cbUnknownAction string
 
-	historyHeader     func(page, totalPages, total int) string
-	historyEmpty      string
-	historyClosed     string
-	historyDBError    string
-	mealDetailText    func(localTime string, before, after int, delta string, nextTarget *int, backdated bool) string
-	editBeforePrompt  func(localTime string, current int) string
-	editAfterPrompt   func(localTime string, current int) string
-	editTimePrompt    func(localTime string) string
-	editTimeInvalid   string
-	editTimeFuture    string
-	editTimeSaved     string
-	deleteConfirmText func(localTime string, before, after int) string
+	historyHeader          func(page, totalPages, total int) string
+	historyEmpty           string
+	historyClosed          string
+	historyDBError         string
+	mealDetailText         func(localTime string, before, after int, delta string, nextTarget *int, backdated bool) string
+	snackDetailText        func(localTime string, before int, backdated bool) string
+	editBeforePrompt       func(localTime string, current int) string
+	editAfterPrompt        func(localTime string, current int) string
+	snackEditBeforePrompt  func(localTime string, current int) string
+	editTimePrompt         func(localTime string) string
+	snackEditTimePrompt    func(localTime string) string
+	editTimeInvalid        string
+	editTimeFuture         string
+	editTimeSaved          string
+	snackEditTimeSaved     string
+	deleteConfirmText      func(localTime string, before, after int) string
+	snackDeleteConfirmText func(localTime string, before int) string
 
 	export7dLabel       func(from, to string) string
 	export30dLabel      func(from, to string) string
@@ -159,9 +174,10 @@ type localeMessages struct {
 }
 
 var enMessages = localeMessages{
-	btnRecordMeal: "🍽 Record meal",
-	btnHistory:    "📝 History",
-	btnExportCSV:  "📊 Export CSV",
+	btnRecordMeal:  "🍽 Record meal",
+	btnRecordSnack: "🍪 Snack",
+	btnHistory:     "📝 History",
+	btnExportCSV:   "📊 Export CSV",
 
 	btnCancel:         "❌ Cancel",
 	btnBack:           "⬅️ Back",
@@ -188,13 +204,15 @@ var enMessages = localeMessages{
 
 	welcomeText: "Hi! I can help you track your satiety before and after meals.\n\n" +
 		"• «🍽 Record meal» — answer 2 questions (1–10 scale)\n" +
-		"• «📝 History» — view, edit, or delete saved meals\n" +
+		"• «🍪 Snack» (/snack) — quick snack entry (1 rating before)\n" +
+		"• «📝 History» — view, edit, or delete saved records\n" +
 		"• «📊 Export CSV» — export data to CSV for a selected period",
 	actionCancelled:    "Action cancelled.",
 	exportChoosePeriod: "Choose a period for CSV export:",
 	unknownInputHint: "Use the buttons below:\n" +
-		"• «🍽 Record meal» — log satiety\n" +
-		"• «📝 History» — view, edit, or delete meals\n" +
+		"• «🍽 Record meal» — log a meal\n" +
+		"• «🍪 Snack» — log a snack\n" +
+		"• «📝 History» — view, edit, or delete records\n" +
 		"• «📊 Export CSV» — download CSV",
 
 	stepBeforeText: "Step 1/2. Rate your satiety BEFORE the meal (1 — very hungry, 10 — overstuffed):",
@@ -227,6 +245,18 @@ var enMessages = localeMessages{
 		)
 	},
 	mealCancelledText: "Recording cancelled.",
+
+	snackBeforeText:         "🍪 Rate your satiety BEFORE the snack (1 — very hungry, 10 — overstuffed):",
+	snackBackdateChooseTime: "When was the snack? Choose an offset or enter a time:",
+	snackBackdateCustomPrompt: "Enter the snack time for today in HH:MM format (e.g. 15:30).\n\n" +
+		"Send /cancel to cancel.",
+	snackBackdateBeforeText: func(localTime string) string {
+		return fmt.Sprintf("Backdated snack (%s).\nRate your satiety BEFORE the snack (1 — very hungry, 10 — overstuffed):", localTime)
+	},
+	snackSavedConfirmation: func(localTime string, before int) string {
+		return fmt.Sprintf("🍪 Snack recorded (%s)\nSatiety before: %d/10", localTime, before)
+	},
+	snackCancelledText: "Recording cancelled.",
 
 	nextTargetPrompt: "At what satiety level do you want to eat next time? (1 — very hungry, 10 — overstuffed):",
 	nextTargetSaved: func(target int) string {
@@ -267,13 +297,14 @@ var enMessages = localeMessages{
 	statsHeader:           "📊 **Satiety stats**",
 	statsColPeriod:        "Period",
 	statsColMeals:         "Meals",
+	statsColSnacks:        "Snacks",
 	statsColBefore:        "Before (med.)",
 	statsColAfter:         "After (med.)",
 	statsPeriod7d:         "Last 7 days",
 	statsPeriodPrevWeek:   "Prev. week",
 	statsPeriod30d:        "Last 30 days",
-	statsNoRecentWeekNote: "No meals recorded in the last 7 days.",
-	statsEmpty:            "No meal records found for the last 30 days.",
+	statsNoRecentWeekNote: "No records found in the last 7 days.",
+	statsEmpty:            "No records found for the last 30 days.",
 	statsDBError:          "Failed to fetch meal statistics from the database.",
 
 	cbInvalidValue:  "Invalid value",
@@ -281,6 +312,7 @@ var enMessages = localeMessages{
 	cbAlreadySaved:  "Already saved",
 	cbMealExpired:   "Entry expired",
 	cbMealNotFound:  "Meal not found",
+	cbSnackNotFound: "Snack not found",
 	cbSaveError:     "Failed to save",
 	cbSaved:         "Saved!",
 	cbDeleted:       "Deleted",
@@ -289,10 +321,10 @@ var enMessages = localeMessages{
 	cbUnknownAction: "Unknown action",
 
 	historyHeader: func(page, totalPages, total int) string {
-		return fmt.Sprintf("📝 Meal history (page %d/%d, total: %d)\nSelect a record to edit or delete:", page, totalPages, total)
+		return fmt.Sprintf("📝 History (page %d/%d, total: %d)\nSelect a record to edit or delete:", page, totalPages, total)
 	},
-	historyEmpty:   "No meal records found yet.",
-	historyClosed:  "Meal history closed.",
+	historyEmpty:   "No records found yet.",
+	historyClosed:  "History closed.",
 	historyDBError: "Failed to load meal records from the database.",
 	mealDetailText: func(localTime string, before, after int, delta string, nextTarget *int, backdated bool) string {
 		var b strings.Builder
@@ -305,11 +337,22 @@ var enMessages = localeMessages{
 		}
 		return b.String()
 	},
+	snackDetailText: func(localTime string, before int, backdated bool) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "🍪 Snack record (%s)\nSatiety before: %d/10", localTime, before)
+		if backdated {
+			b.WriteString("\nBackdated: yes")
+		}
+		return b.String()
+	},
 	editBeforePrompt: func(localTime string, current int) string {
 		return fmt.Sprintf("Meal (%s)\nCurrent satiety BEFORE: %d/10\n\nChoose a new rating (1–10):", localTime, current)
 	},
 	editAfterPrompt: func(localTime string, current int) string {
 		return fmt.Sprintf("Meal (%s)\nCurrent satiety AFTER: %d/10\n\nChoose a new rating (1–10):", localTime, current)
+	},
+	snackEditBeforePrompt: func(localTime string, current int) string {
+		return fmt.Sprintf("Snack (%s)\nCurrent satiety BEFORE: %d/10\n\nChoose a new rating (1–10):", localTime, current)
 	},
 	editTimePrompt: func(localTime string) string {
 		return fmt.Sprintf(
@@ -317,13 +360,23 @@ var enMessages = localeMessages{
 			localTime,
 		)
 	},
+	snackEditTimePrompt: func(localTime string) string {
+		return fmt.Sprintf(
+			"Editing snack time (current: %s).\nEnter a new time as HH:MM (keeps the same date), DD.MM.YYYY HH:MM, or YYYY-MM-DD HH:MM.\n\nSend /cancel to cancel.",
+			localTime,
+		)
+	},
 	editTimeInvalid: "Could not parse date/time. Use HH:MM, DD.MM.YYYY HH:MM, or YYYY-MM-DD HH:MM (e.g. 13:30 or 10.12.2026 13:30).\n\n" +
 		"Send /cancel to cancel.",
 	editTimeFuture: "That time is in the future. Please enter a time earlier than now.\n\n" +
 		"Send /cancel to cancel.",
-	editTimeSaved: "✅ Meal time updated.",
+	editTimeSaved:      "✅ Meal time updated.",
+	snackEditTimeSaved: "✅ Snack time updated.",
 	deleteConfirmText: func(localTime string, before, after int) string {
 		return fmt.Sprintf("🗑 Delete this meal record?\n\n%s — %d → %d\n\nThis action cannot be undone.", localTime, before, after)
+	},
+	snackDeleteConfirmText: func(localTime string, before int) string {
+		return fmt.Sprintf("🗑 Delete this snack record?\n\n🍪 %s — %d/10\n\nThis action cannot be undone.", localTime, before)
 	},
 
 	export7dLabel: func(from, to string) string {
@@ -387,9 +440,10 @@ var enMessages = localeMessages{
 }
 
 var ruMessages = localeMessages{
-	btnRecordMeal: "🍽 Записать приём пищи",
-	btnHistory:    "📝 История",
-	btnExportCSV:  "📊 Выгрузить CSV",
+	btnRecordMeal:  "🍽 Записать приём пищи",
+	btnRecordSnack: "🍪 Перекус",
+	btnHistory:     "📝 История",
+	btnExportCSV:   "📊 Выгрузить CSV",
 
 	btnCancel:         "❌ Отмена",
 	btnBack:           "⬅️ Назад",
@@ -416,12 +470,14 @@ var ruMessages = localeMessages{
 
 	welcomeText: "Привет! Я помогу отслеживать сытость до и после приёма пищи.\n\n" +
 		"• «🍽 Записать приём пищи» — ответить на 2 вопроса (шкала 1–10)\n" +
+		"• «🍪 Перекус» (/snack) — быстрая запись перекуса (1 оценка до)\n" +
 		"• «📝 История» — просмотр, редактирование и удаление записей\n" +
 		"• «📊 Выгрузить CSV» — выгрузить данные в CSV за выбранный период",
 	actionCancelled:    "Действие отменено.",
 	exportChoosePeriod: "Выберите период для выгрузки данных в CSV:",
 	unknownInputHint: "Используйте кнопки ниже:\n" +
-		"• «🍽 Записать приём пищи» — записать сытость\n" +
+		"• «🍽 Записать приём пищи» — записать приём пищи\n" +
+		"• «🍪 Перекус» — записать перекус\n" +
 		"• «📝 История» — редактировать или удалить записи\n" +
 		"• «📊 Выгрузить CSV» — скачать CSV",
 
@@ -455,6 +511,18 @@ var ruMessages = localeMessages{
 		)
 	},
 	mealCancelledText: "Запись отменена.",
+
+	snackBeforeText:         "🍪 Оцените сытость ДО перекуса (1 — очень голоден, 10 — переел):",
+	snackBackdateChooseTime: "Когда был перекус? Выберите вариант или введите время:",
+	snackBackdateCustomPrompt: "Введите время перекуса за сегодня в формате ЧЧ:ММ (например, 15:30).\n\n" +
+		"Для отмены введите /cancel.",
+	snackBackdateBeforeText: func(localTime string) string {
+		return fmt.Sprintf("Перекус задним числом (%s).\nОцените сытость ДО перекуса (1 — очень голоден, 10 — переел):", localTime)
+	},
+	snackSavedConfirmation: func(localTime string, before int) string {
+		return fmt.Sprintf("🍪 Перекус записан (%s)\nСытость до: %d/10", localTime, before)
+	},
+	snackCancelledText: "Запись отменена.",
 
 	nextTargetPrompt: "На каком уровне сытости вы хотите поесть в следующий раз? (1 — очень голоден, 10 — переел):",
 	nextTargetSaved: func(target int) string {
@@ -495,13 +563,14 @@ var ruMessages = localeMessages{
 	statsHeader:           "📊 **Статистика сытости**",
 	statsColPeriod:        "Период",
 	statsColMeals:         "Приёмов",
+	statsColSnacks:        "Перекусы",
 	statsColBefore:        "До еды (мед.)",
 	statsColAfter:         "После еды (мед.)",
 	statsPeriod7d:         "За 7 дней",
 	statsPeriodPrevWeek:   "Прошлая нед.",
 	statsPeriod30d:        "За 30 дней",
-	statsNoRecentWeekNote: "За последние 7 дней записей о приёмах пищи нет.",
-	statsEmpty:            "За последние 30 дней записей о приёмах пищи не найдено.",
+	statsNoRecentWeekNote: "За последние 7 дней записей нет.",
+	statsEmpty:            "За последние 30 дней записей не найдено.",
 	statsDBError:          "Не удалось получить статистику из базы данных.",
 
 	cbInvalidValue:  "Некорректное значение",
@@ -509,6 +578,7 @@ var ruMessages = localeMessages{
 	cbAlreadySaved:  "Уже сохранено",
 	cbMealExpired:   "Запись устарела",
 	cbMealNotFound:  "Запись не найдена",
+	cbSnackNotFound: "Перекус не найден",
 	cbSaveError:     "Ошибка сохранения",
 	cbSaved:         "Сохранено!",
 	cbDeleted:       "Удалено",
@@ -517,10 +587,10 @@ var ruMessages = localeMessages{
 	cbUnknownAction: "Неизвестное действие",
 
 	historyHeader: func(page, totalPages, total int) string {
-		return fmt.Sprintf("📝 История приёмов пищи (стр. %d/%d, всего: %d)\nВыберите запись для редактирования или удаления:", page, totalPages, total)
+		return fmt.Sprintf("📝 История (стр. %d/%d, всего: %d)\nВыберите запись для редактирования или удаления:", page, totalPages, total)
 	},
-	historyEmpty:   "Записей о приёмах пищи пока нет.",
-	historyClosed:  "История приёмов пищи закрыта.",
+	historyEmpty:   "Записей пока нет.",
+	historyClosed:  "История закрыта.",
 	historyDBError: "Не удалось загрузить записи из базы данных.",
 	mealDetailText: func(localTime string, before, after int, delta string, nextTarget *int, backdated bool) string {
 		var b strings.Builder
@@ -533,11 +603,22 @@ var ruMessages = localeMessages{
 		}
 		return b.String()
 	},
+	snackDetailText: func(localTime string, before int, backdated bool) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "🍪 Запись о перекусе (%s)\nСытость до: %d/10", localTime, before)
+		if backdated {
+			b.WriteString("\nЗадним числом: да")
+		}
+		return b.String()
+	},
 	editBeforePrompt: func(localTime string, current int) string {
 		return fmt.Sprintf("Запись (%s)\nТекущая сытость ДО еды: %d/10\n\nВыберите новое значение (1–10):", localTime, current)
 	},
 	editAfterPrompt: func(localTime string, current int) string {
 		return fmt.Sprintf("Запись (%s)\nТекущая сытость ПОСЛЕ еды: %d/10\n\nВыберите новое значение (1–10):", localTime, current)
+	},
+	snackEditBeforePrompt: func(localTime string, current int) string {
+		return fmt.Sprintf("Перекус (%s)\nТекущая сытость ДО перекуса: %d/10\n\nВыберите новое значение (1–10):", localTime, current)
 	},
 	editTimePrompt: func(localTime string) string {
 		return fmt.Sprintf(
@@ -545,13 +626,23 @@ var ruMessages = localeMessages{
 			localTime,
 		)
 	},
+	snackEditTimePrompt: func(localTime string) string {
+		return fmt.Sprintf(
+			"Изменение времени перекуса (текущее: %s).\nВведите новое время в формате ЧЧ:ММ (дата сохранится), ДД.ММ.ГГГГ ЧЧ:ММ или ГГГГ-ММ-ДД ЧЧ:ММ.\n\nДля отмены введите /cancel.",
+			localTime,
+		)
+	},
 	editTimeInvalid: "Не удалось распознать дату/время. Используйте ЧЧ:ММ, ДД.ММ.ГГГГ ЧЧ:ММ или ГГГГ-ММ-ДД ЧЧ:ММ (например, 13:30 или 10.12.2026 13:30).\n\n" +
 		"Для отмены введите /cancel.",
 	editTimeFuture: "Это время из будущего. Введите время не позже текущего.\n\n" +
 		"Для отмены введите /cancel.",
-	editTimeSaved: "✅ Время записи обновлено.",
+	editTimeSaved:      "✅ Время записи обновлено.",
+	snackEditTimeSaved: "✅ Время перекуса обновлено.",
 	deleteConfirmText: func(localTime string, before, after int) string {
 		return fmt.Sprintf("🗑 Удалить эту запись о приёме пищи?\n\n%s — %d → %d\n\nЭто действие нельзя отменить.", localTime, before, after)
+	},
+	snackDeleteConfirmText: func(localTime string, before int) string {
+		return fmt.Sprintf("🗑 Удалить эту запись о перекусе?\n\n🍪 %s — %d/10\n\nЭто действие нельзя отменить.", localTime, before)
 	},
 
 	export7dLabel: func(from, to string) string {
@@ -623,6 +714,10 @@ func messagesFor(loc Locale) localeMessages {
 
 func isRecordMealButton(text string) bool {
 	return text == enMessages.btnRecordMeal || text == ruMessages.btnRecordMeal
+}
+
+func isRecordSnackButton(text string) bool {
+	return text == enMessages.btnRecordSnack || text == ruMessages.btnRecordSnack
 }
 
 func isHistoryButton(text string) bool {

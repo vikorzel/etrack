@@ -36,6 +36,12 @@ type MealStore interface {
 	LatestMeal(ctx context.Context, userID int64) (*storage.Meal, error)
 	SetMealNextTarget(ctx context.Context, userID, mealID int64, target int) error
 	CountMealsSinceLastWeight(ctx context.Context, userID int64) (int, error)
+	SaveSnack(ctx context.Context, snack storage.Snack) (int64, error)
+	GetSnack(ctx context.Context, userID, snackID int64) (*storage.Snack, error)
+	ListSnacks(ctx context.Context, userID int64, from, to *time.Time) ([]storage.Snack, error)
+	UpdateSnack(ctx context.Context, snack storage.Snack) error
+	DeleteSnack(ctx context.Context, userID, snackID int64) error
+	ListRecentHistory(ctx context.Context, userID int64, limit, offset int) ([]storage.HistoryEntry, int, error)
 	SaveWeight(ctx context.Context, weight storage.Weight) (int64, error)
 	ListWeights(ctx context.Context, userID int64, from, to *time.Time) ([]storage.Weight, error)
 	CreatePendingMeal(ctx context.Context, pm storage.PendingMeal) (int64, error)
@@ -92,7 +98,7 @@ type Handler struct {
 	mu                   sync.Mutex
 	awaitingRange        map[int64]bool
 	awaitingWeight       map[int64]bool
-	awaitingBackdateTime map[int64]bool
+	awaitingBackdateTime map[int64]storage.RecordKind
 	awaitingEditTime     map[int64]editTimeState
 	savedMsgKeys         map[string]time.Time
 	adminSessions        map[int64]time.Time
@@ -116,7 +122,7 @@ func NewHandler(store MealStore, loc *time.Location, weighInInterval int, opts .
 		now:                  time.Now,
 		awaitingRange:        make(map[int64]bool),
 		awaitingWeight:       make(map[int64]bool),
-		awaitingBackdateTime: make(map[int64]bool),
+		awaitingBackdateTime: make(map[int64]storage.RecordKind),
 		awaitingEditTime:     make(map[int64]editTimeState),
 		savedMsgKeys:         make(map[string]time.Time),
 		adminSessions:        make(map[int64]time.Time),
@@ -187,6 +193,15 @@ func (h *Handler) handleMessage(ctx context.Context, s Sender, msg *models.Messa
 		}); err != nil {
 			log.Printf("send step 1 message: %v", err)
 		}
+	case isRecordSnackButton(text) || cmd == "/snack":
+		h.clearPendingInput(userID)
+		if _, err := s.SendMessage(ctx, &tgbot.SendMessageParams{
+			ChatID:      chatID,
+			Text:        msgs.snackBeforeText,
+			ReplyMarkup: snackBeforeKeyboard(locale),
+		}); err != nil {
+			log.Printf("send snack prompt: %v", err)
+		}
 	case isHistoryButton(text) || cmd == "/history":
 		h.clearPendingInput(userID)
 		h.handleHistoryCommand(ctx, s, chatID, userID, locale)
@@ -201,11 +216,17 @@ func (h *Handler) handleMessage(ctx context.Context, s Sender, msg *models.Messa
 		}
 	case h.isAwaitingWeight(userID):
 		h.handleWeightInput(ctx, s, chatID, userID, locale, text)
-	case h.isAwaitingBackdateTime(userID):
-		h.handleBackdateTimeInput(ctx, s, chatID, userID, locale, text)
 	case h.isAwaitingRange(userID):
 		h.handleCustomRangeInput(ctx, s, chatID, userID, locale, text)
 	default:
+		if kind, ok := h.getAwaitingBackdateTime(userID); ok {
+			if kind == storage.RecordKindSnack {
+				h.handleSnackBackdateTimeInput(ctx, s, chatID, userID, locale, text)
+			} else {
+				h.handleBackdateTimeInput(ctx, s, chatID, userID, locale, text)
+			}
+			return
+		}
 		if st, ok := h.getAwaitingEditTime(userID); ok {
 			h.handleEditTimeInput(ctx, s, chatID, userID, locale, text, st)
 			return
@@ -278,6 +299,8 @@ func (h *Handler) handleCallback(ctx context.Context, s Sender, cb *models.Callb
 	switch {
 	case strings.HasPrefix(cb.Data, "meal:"):
 		h.handleMealCallback(cc, cb.Data)
+	case strings.HasPrefix(cb.Data, "snack:"):
+		h.handleSnackCallback(cc, cb.Data)
 	case strings.HasPrefix(cb.Data, "history:"):
 		h.handleHistoryCallback(cc, cb.Data)
 	case strings.HasPrefix(cb.Data, "weight:"):

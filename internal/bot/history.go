@@ -49,6 +49,9 @@ func (h *Handler) handleHistoryCallback(cc callbackContext, data string) {
 		cc.answer("", false)
 		cc.updateMessage(text, markup)
 
+	case strings.HasPrefix(data, "history:snack:"):
+		h.handleSnackHistoryCallback(cc, strings.TrimPrefix(data, "history:snack:"))
+
 	case strings.HasPrefix(data, "history:view:"):
 		h.clearAwaitingEditTime(cc.userID)
 		mealID, page, ok := parseMealAndPage(strings.TrimPrefix(data, "history:view:"))
@@ -115,17 +118,72 @@ func (h *Handler) handleHistoryCallback(cc callbackContext, data string) {
 	}
 }
 
-// buildHistoryPage queries a page of meals for userID, clamping page to valid bounds.
-// It returns (text, markup, hasMeals).
+func (h *Handler) handleSnackHistoryCallback(cc callbackContext, sub string) {
+	switch {
+	case strings.HasPrefix(sub, "view:"):
+		h.clearAwaitingEditTime(cc.userID)
+		snackID, page, ok := parseMealAndPage(strings.TrimPrefix(sub, "view:"))
+		if !ok {
+			cc.answer(cc.msgs.cbInvalidData, true)
+			return
+		}
+		h.showSnackDetailCallback(cc, snackID, page, "")
+
+	case strings.HasPrefix(sub, "edit:before:"):
+		h.clearAwaitingEditTime(cc.userID)
+		snackID, page, ok := parseMealAndPage(strings.TrimPrefix(sub, "edit:before:"))
+		if !ok {
+			cc.answer(cc.msgs.cbInvalidData, true)
+			return
+		}
+		h.promptEditSnackBeforeCallback(cc, snackID, page)
+
+	case strings.HasPrefix(sub, "set:before:"):
+		h.clearAwaitingEditTime(cc.userID)
+		h.applyEditSnackBeforeCallback(cc, strings.TrimPrefix(sub, "set:before:"))
+
+	case strings.HasPrefix(sub, "edit:time:"):
+		snackID, page, ok := parseMealAndPage(strings.TrimPrefix(sub, "edit:time:"))
+		if !ok {
+			cc.answer(cc.msgs.cbInvalidData, true)
+			return
+		}
+		h.promptEditSnackTimeCallback(cc, snackID, page)
+
+	case strings.HasPrefix(sub, "del:"):
+		h.clearAwaitingEditTime(cc.userID)
+		snackID, page, ok := parseMealAndPage(strings.TrimPrefix(sub, "del:"))
+		if !ok {
+			cc.answer(cc.msgs.cbInvalidData, true)
+			return
+		}
+		h.promptDeleteSnackCallback(cc, snackID, page)
+
+	case strings.HasPrefix(sub, "delconfirm:"):
+		h.clearAwaitingEditTime(cc.userID)
+		snackID, page, ok := parseMealAndPage(strings.TrimPrefix(sub, "delconfirm:"))
+		if !ok {
+			cc.answer(cc.msgs.cbInvalidData, true)
+			return
+		}
+		h.confirmDeleteSnackCallback(cc, snackID, page)
+
+	default:
+		cc.answer(cc.msgs.cbUnknownAction, false)
+	}
+}
+
+// buildHistoryPage queries a page of meals and snacks for userID, clamping page to valid bounds.
+// It returns (text, markup, hasEntries).
 func (h *Handler) buildHistoryPage(ctx context.Context, userID int64, locale Locale, page int) (string, models.ReplyMarkup, bool) {
 	msgs := messagesFor(locale)
 	if page < 0 {
 		page = 0
 	}
 
-	meals, total, err := h.store.ListRecentMeals(ctx, userID, historyPageSize, page*historyPageSize)
+	entries, total, err := h.store.ListRecentHistory(ctx, userID, historyPageSize, page*historyPageSize)
 	if err != nil {
-		log.Printf("list recent meals for user %d: %v", userID, err)
+		log.Printf("list recent history for user %d: %v", userID, err)
 		return msgs.historyDBError, nil, false
 	}
 	if total == 0 {
@@ -135,9 +193,9 @@ func (h *Handler) buildHistoryPage(ctx context.Context, userID int64, locale Loc
 	totalPages := (total + historyPageSize - 1) / historyPageSize
 	if page >= totalPages {
 		page = totalPages - 1
-		meals, total, err = h.store.ListRecentMeals(ctx, userID, historyPageSize, page*historyPageSize)
+		entries, total, err = h.store.ListRecentHistory(ctx, userID, historyPageSize, page*historyPageSize)
 		if err != nil {
-			log.Printf("list recent meals (clamped) for user %d: %v", userID, err)
+			log.Printf("list recent history (clamped) for user %d: %v", userID, err)
 			return msgs.historyDBError, nil, false
 		}
 		if total == 0 {
@@ -147,7 +205,7 @@ func (h *Handler) buildHistoryPage(ctx context.Context, userID int64, locale Loc
 	}
 
 	return msgs.historyHeader(page+1, totalPages, total),
-		historyListKeyboard(locale, h.loc, meals, page, totalPages),
+		historyListKeyboard(locale, h.loc, entries, page, totalPages),
 		true
 }
 
@@ -172,6 +230,28 @@ func (h *Handler) formatMealDetail(locale Locale, meal *storage.Meal) string {
 	localTime := meal.RecordedAt.In(h.loc).Format("02.01.2006 15:04")
 	delta := formatSignedDelta(meal.SatietyAfter - meal.SatietyBefore)
 	return msgs.mealDetailText(localTime, meal.SatietyBefore, meal.SatietyAfter, delta, meal.NextSatietyTarget, meal.Backdated)
+}
+
+func (h *Handler) showSnackDetailCallback(cc callbackContext, snackID int64, page int, cbText string) {
+	snack, err := h.store.GetSnack(cc.ctx, cc.userID, snackID)
+	if err != nil {
+		log.Printf("get snack %d for user %d: %v", snackID, cc.userID, err)
+		cc.answer(cc.msgs.cbSaveError, true)
+		return
+	}
+	if snack == nil {
+		cc.answer(cc.msgs.cbSnackNotFound, false)
+		return
+	}
+
+	cc.answer(cbText, false)
+	cc.updateMessage(h.formatSnackDetail(cc.locale, snack), snackDetailKeyboard(cc.locale, snack.ID, page))
+}
+
+func (h *Handler) formatSnackDetail(locale Locale, snack *storage.Snack) string {
+	msgs := messagesFor(locale)
+	localTime := snack.RecordedAt.In(h.loc).Format("02.01.2006 15:04")
+	return msgs.snackDetailText(localTime, snack.SatietyBefore, snack.Backdated)
 }
 
 func parseMealAndPage(payload string) (mealID int64, page int, ok bool) {
@@ -260,6 +340,67 @@ func (h *Handler) applyEditSatietyCallback(cc callbackContext, field, payload st
 	cc.updateMessage(h.formatMealDetail(cc.locale, meal), mealDetailKeyboard(cc.locale, meal.ID, page))
 }
 
+func (h *Handler) promptEditSnackBeforeCallback(cc callbackContext, snackID int64, page int) {
+	snack, err := h.store.GetSnack(cc.ctx, cc.userID, snackID)
+	if err != nil {
+		log.Printf("get snack %d for edit before user %d: %v", snackID, cc.userID, err)
+		cc.answer(cc.msgs.cbSaveError, true)
+		return
+	}
+	if snack == nil {
+		cc.answer(cc.msgs.cbSnackNotFound, false)
+		return
+	}
+
+	localTime := snack.RecordedAt.In(h.loc).Format("02.01.2006 15:04")
+	cc.answer("", false)
+	cc.updateMessage(cc.msgs.snackEditBeforePrompt(localTime, snack.SatietyBefore), snackEditBeforeKeyboard(cc.locale, snack.ID, page))
+}
+
+func (h *Handler) applyEditSnackBeforeCallback(cc callbackContext, payload string) {
+	parts := strings.Split(payload, ":")
+	if len(parts) != 3 {
+		cc.answer(cc.msgs.cbInvalidData, true)
+		return
+	}
+	snackID, errID := strconv.ParseInt(parts[0], 10, 64)
+	page, errPage := strconv.Atoi(parts[1])
+	val, errVal := parseSatiety(parts[2])
+	if errID != nil || snackID <= 0 || errPage != nil || page < 0 {
+		cc.answer(cc.msgs.cbInvalidData, true)
+		return
+	}
+	if errVal != nil {
+		cc.answer(cc.msgs.cbInvalidValue, true)
+		return
+	}
+
+	snack, err := h.store.GetSnack(cc.ctx, cc.userID, snackID)
+	if err != nil {
+		log.Printf("get snack %d for set before user %d: %v", snackID, cc.userID, err)
+		cc.answer(cc.msgs.cbSaveError, true)
+		return
+	}
+	if snack == nil {
+		cc.answer(cc.msgs.cbSnackNotFound, false)
+		return
+	}
+
+	snack.SatietyBefore = val
+	if err := h.store.UpdateSnack(cc.ctx, *snack); err != nil {
+		if errors.Is(err, storage.ErrSnackNotFound) {
+			cc.answer(cc.msgs.cbSnackNotFound, false)
+			return
+		}
+		log.Printf("update snack %d for user %d: %v", snackID, cc.userID, err)
+		cc.answer(cc.msgs.cbSaveError, true)
+		return
+	}
+
+	cc.answer(cc.msgs.cbSaved, false)
+	cc.updateMessage(h.formatSnackDetail(cc.locale, snack), snackDetailKeyboard(cc.locale, snack.ID, page))
+}
+
 func (h *Handler) promptEditTimeCallback(cc callbackContext, mealID int64, page int) {
 	meal, err := h.store.GetMeal(cc.ctx, cc.userID, mealID)
 	if err != nil {
@@ -272,17 +413,40 @@ func (h *Handler) promptEditTimeCallback(cc callbackContext, mealID int64, page 
 		return
 	}
 
-	h.setAwaitingEditTime(cc.userID, meal.ID, page)
+	h.setAwaitingEditTime(cc.userID, storage.RecordKindMeal, meal.ID, page)
 	localTime := meal.RecordedAt.In(h.loc).Format("02.01.2006 15:04")
 	cc.answer("", false)
 	cc.updateMessage(cc.msgs.editTimePrompt(localTime), nil)
 }
 
-func (h *Handler) handleEditTimeInput(ctx context.Context, s Sender, chatID, userID int64, locale Locale, text string, st editTimeState) {
-	msgs := messagesFor(locale)
-	meal, err := h.store.GetMeal(ctx, userID, st.mealID)
+func (h *Handler) promptEditSnackTimeCallback(cc callbackContext, snackID int64, page int) {
+	snack, err := h.store.GetSnack(cc.ctx, cc.userID, snackID)
 	if err != nil {
-		log.Printf("get meal %d for edit time input user %d: %v", st.mealID, userID, err)
+		log.Printf("get snack %d for edit time user %d: %v", snackID, cc.userID, err)
+		cc.answer(cc.msgs.cbSaveError, true)
+		return
+	}
+	if snack == nil {
+		cc.answer(cc.msgs.cbSnackNotFound, false)
+		return
+	}
+
+	h.setAwaitingEditTime(cc.userID, storage.RecordKindSnack, snack.ID, page)
+	localTime := snack.RecordedAt.In(h.loc).Format("02.01.2006 15:04")
+	cc.answer("", false)
+	cc.updateMessage(cc.msgs.snackEditTimePrompt(localTime), nil)
+}
+
+func (h *Handler) handleEditTimeInput(ctx context.Context, s Sender, chatID, userID int64, locale Locale, text string, st editTimeState) {
+	if st.kind == storage.RecordKindSnack {
+		h.handleEditSnackTimeInput(ctx, s, chatID, userID, locale, text, st)
+		return
+	}
+
+	msgs := messagesFor(locale)
+	meal, err := h.store.GetMeal(ctx, userID, st.recordID)
+	if err != nil {
+		log.Printf("get meal %d for edit time input user %d: %v", st.recordID, userID, err)
 		h.clearAwaitingEditTime(userID)
 		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.historyDBError)
 		return
@@ -322,6 +486,53 @@ func (h *Handler) handleEditTimeInput(ctx context.Context, s Sender, chatID, use
 		ReplyMarkup: mealDetailKeyboard(locale, meal.ID, st.page),
 	}); err != nil {
 		log.Printf("send updated meal detail for user %d: %v", userID, err)
+	}
+}
+
+func (h *Handler) handleEditSnackTimeInput(ctx context.Context, s Sender, chatID, userID int64, locale Locale, text string, st editTimeState) {
+	msgs := messagesFor(locale)
+	snack, err := h.store.GetSnack(ctx, userID, st.recordID)
+	if err != nil {
+		log.Printf("get snack %d for edit time input user %d: %v", st.recordID, userID, err)
+		h.clearAwaitingEditTime(userID)
+		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.historyDBError)
+		return
+	}
+	if snack == nil {
+		h.clearAwaitingEditTime(userID)
+		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.cbSnackNotFound)
+		return
+	}
+
+	chosen, ok := parseEditTimestamp(text, snack.RecordedAt.In(h.loc), h.loc)
+	if !ok {
+		h.sendText(ctx, s, chatID, msgs.editTimeInvalid)
+		return
+	}
+	if chosen.After(h.now().In(h.loc)) {
+		h.sendText(ctx, s, chatID, msgs.editTimeFuture)
+		return
+	}
+
+	snack.RecordedAt = chosen.UTC()
+	if err := h.store.UpdateSnack(ctx, *snack); err != nil {
+		h.clearAwaitingEditTime(userID)
+		if errors.Is(err, storage.ErrSnackNotFound) {
+			h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.cbSnackNotFound)
+			return
+		}
+		log.Printf("update snack %d time for user %d: %v", snack.ID, userID, err)
+		h.sendTextWithMainMenu(ctx, s, chatID, locale, msgs.historyDBError)
+		return
+	}
+
+	h.clearAwaitingEditTime(userID)
+	if _, err := s.SendMessage(ctx, &tgbot.SendMessageParams{
+		ChatID:      chatID,
+		Text:        msgs.snackEditTimeSaved + "\n\n" + h.formatSnackDetail(locale, snack),
+		ReplyMarkup: snackDetailKeyboard(locale, snack.ID, st.page),
+	}); err != nil {
+		log.Printf("send updated snack detail for user %d: %v", userID, err)
 	}
 }
 
@@ -374,6 +585,42 @@ func (h *Handler) confirmDeleteMealCallback(cc callbackContext, mealID int64, pa
 			return
 		}
 		log.Printf("delete meal %d for user %d: %v", mealID, cc.userID, err)
+		cc.answer(cc.msgs.cbSaveError, true)
+		return
+	}
+
+	text, markup, _ := h.buildHistoryPage(cc.ctx, cc.userID, cc.locale, page)
+	cc.answer(cc.msgs.cbDeleted, false)
+	cc.updateMessage(text, markup)
+}
+
+func (h *Handler) promptDeleteSnackCallback(cc callbackContext, snackID int64, page int) {
+	snack, err := h.store.GetSnack(cc.ctx, cc.userID, snackID)
+	if err != nil {
+		log.Printf("get snack %d for delete prompt user %d: %v", snackID, cc.userID, err)
+		cc.answer(cc.msgs.cbSaveError, true)
+		return
+	}
+	if snack == nil {
+		cc.answer(cc.msgs.cbSnackNotFound, false)
+		return
+	}
+
+	localTime := snack.RecordedAt.In(h.loc).Format("02.01.2006 15:04")
+	cc.answer("", false)
+	cc.updateMessage(
+		cc.msgs.snackDeleteConfirmText(localTime, snack.SatietyBefore),
+		snackDeleteConfirmKeyboard(cc.locale, snack.ID, page),
+	)
+}
+
+func (h *Handler) confirmDeleteSnackCallback(cc callbackContext, snackID int64, page int) {
+	if err := h.store.DeleteSnack(cc.ctx, cc.userID, snackID); err != nil {
+		if errors.Is(err, storage.ErrSnackNotFound) {
+			cc.answer(cc.msgs.cbSnackNotFound, false)
+			return
+		}
+		log.Printf("delete snack %d for user %d: %v", snackID, cc.userID, err)
 		cc.answer(cc.msgs.cbSaveError, true)
 		return
 	}

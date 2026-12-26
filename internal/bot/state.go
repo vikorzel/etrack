@@ -3,13 +3,16 @@ package bot
 import (
 	"fmt"
 	"time"
+
+	"meal-bot/internal/storage"
 )
 
 const savedKeyTTL = time.Hour
 
 type editTimeState struct {
-	mealID int64
-	page   int
+	kind     storage.RecordKind
+	recordID int64
+	page     int
 }
 
 func (h *Handler) setAwaitingRange(userID int64, waiting bool) {
@@ -50,32 +53,38 @@ func (h *Handler) isAwaitingWeight(userID int64) bool {
 	return h.awaitingWeight[userID]
 }
 
-func (h *Handler) setAwaitingBackdateTime(userID int64, waiting bool) {
+func (h *Handler) setAwaitingBackdateTime(userID int64, kind storage.RecordKind) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if waiting {
+	if kind != "" {
 		delete(h.awaitingRange, userID)
 		delete(h.awaitingWeight, userID)
 		delete(h.awaitingEditTime, userID)
-		h.awaitingBackdateTime[userID] = true
+		h.awaitingBackdateTime[userID] = kind
 	} else {
 		delete(h.awaitingBackdateTime, userID)
 	}
 }
 
-func (h *Handler) isAwaitingBackdateTime(userID int64) bool {
+func (h *Handler) getAwaitingBackdateTime(userID int64) (storage.RecordKind, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.awaitingBackdateTime[userID]
+	kind, ok := h.awaitingBackdateTime[userID]
+	return kind, ok
 }
 
-func (h *Handler) setAwaitingEditTime(userID, mealID int64, page int) {
+func (h *Handler) isAwaitingBackdateTime(userID int64) bool {
+	_, ok := h.getAwaitingBackdateTime(userID)
+	return ok
+}
+
+func (h *Handler) setAwaitingEditTime(userID int64, kind storage.RecordKind, recordID int64, page int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.awaitingRange, userID)
 	delete(h.awaitingWeight, userID)
 	delete(h.awaitingBackdateTime, userID)
-	h.awaitingEditTime[userID] = editTimeState{mealID: mealID, page: page}
+	h.awaitingEditTime[userID] = editTimeState{kind: kind, recordID: recordID, page: page}
 }
 
 func (h *Handler) getAwaitingEditTime(userID int64) (editTimeState, bool) {

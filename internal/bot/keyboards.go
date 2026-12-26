@@ -16,6 +16,7 @@ func mainKeyboard(locale Locale) *models.ReplyKeyboardMarkup {
 		Keyboard: [][]models.KeyboardButton{
 			{
 				{Text: msgs.btnRecordMeal},
+				{Text: msgs.btnRecordSnack},
 			},
 			{
 				{Text: msgs.btnHistory},
@@ -35,6 +36,50 @@ func satietyBeforeKeyboard(locale Locale) *models.InlineKeyboardMarkup {
 	rows = append(rows, []models.InlineKeyboardButton{
 		{Text: msgs.btnBackdate, CallbackData: "meal:backdate:menu"},
 		{Text: msgs.btnCancel, CallbackData: "meal:cancel"},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func snackBeforeKeyboard(locale Locale) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("snack:before:%d", n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnBackdate, CallbackData: "snack:backdate:menu"},
+		{Text: msgs.btnCancel, CallbackData: "snack:cancel"},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func snackBackdateMenuKeyboard(locale Locale) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{
+				{Text: msgs.btnBackdate30m, CallbackData: "snack:backdate:offset:30"},
+				{Text: msgs.btnBackdate1h, CallbackData: "snack:backdate:offset:60"},
+				{Text: msgs.btnBackdate2h, CallbackData: "snack:backdate:offset:120"},
+			},
+			{
+				{Text: msgs.btnBackdateCustom, CallbackData: "snack:backdate:custom"},
+			},
+			{
+				{Text: msgs.btnBack, CallbackData: "snack:back"},
+				{Text: msgs.btnCancel, CallbackData: "snack:cancel"},
+			},
+		},
+	}
+}
+
+func snackBackdatedBeforeKeyboard(locale Locale, ts int64) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("snack:bd:before:%d:%d", ts, n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnBack, CallbackData: "snack:backdate:menu"},
+		{Text: msgs.btnCancel, CallbackData: "snack:cancel"},
 	})
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
@@ -190,13 +235,20 @@ func exportPeriodKeyboard(locale Locale) *models.InlineKeyboardMarkup {
 	}
 }
 
-func historyListKeyboard(locale Locale, loc *time.Location, meals []storage.Meal, page, totalPages int) *models.InlineKeyboardMarkup {
+func historyListKeyboard(locale Locale, loc *time.Location, entries []storage.HistoryEntry, page, totalPages int) *models.InlineKeyboardMarkup {
 	msgs := messagesFor(locale)
-	rows := make([][]models.InlineKeyboardButton, 0, len(meals)+2)
-	for _, m := range meals {
-		label := fmt.Sprintf("%s  (%d → %d)", m.RecordedAt.In(loc).Format("02.01 15:04"), m.SatietyBefore, m.SatietyAfter)
+	rows := make([][]models.InlineKeyboardButton, 0, len(entries)+2)
+	for _, e := range entries {
+		var label, cbData string
+		if e.Kind == storage.RecordKindSnack {
+			label = fmt.Sprintf("🍪 %s  (%d)", e.RecordedAt.In(loc).Format("02.01 15:04"), e.SatietyBefore)
+			cbData = fmt.Sprintf("history:snack:view:%d:%d", e.ID, page)
+		} else {
+			label = fmt.Sprintf("%s  (%d → %d)", e.RecordedAt.In(loc).Format("02.01 15:04"), e.SatietyBefore, e.SatietyAfter)
+			cbData = fmt.Sprintf("history:view:%d:%d", e.ID, page)
+		}
 		rows = append(rows, []models.InlineKeyboardButton{
-			{Text: label, CallbackData: fmt.Sprintf("history:view:%d:%d", m.ID, page)},
+			{Text: label, CallbackData: cbData},
 		})
 	}
 
@@ -242,6 +294,24 @@ func mealDetailKeyboard(locale Locale, mealID int64, page int) *models.InlineKey
 	}
 }
 
+func snackDetailKeyboard(locale Locale, snackID int64, page int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{
+				{Text: msgs.btnEditBefore, CallbackData: fmt.Sprintf("history:snack:edit:before:%d:%d", snackID, page)},
+				{Text: msgs.btnEditTime, CallbackData: fmt.Sprintf("history:snack:edit:time:%d:%d", snackID, page)},
+			},
+			{
+				{Text: msgs.btnDeleteMeal, CallbackData: fmt.Sprintf("history:snack:del:%d:%d", snackID, page)},
+			},
+			{
+				{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:list:%d", page)},
+			},
+		},
+	}
+}
+
 func mealEditSatietyKeyboard(locale Locale, field string, mealID int64, page int) *models.InlineKeyboardMarkup {
 	msgs := messagesFor(locale)
 	rows := scaleRows(func(n int) string {
@@ -249,6 +319,17 @@ func mealEditSatietyKeyboard(locale Locale, field string, mealID int64, page int
 	})
 	rows = append(rows, []models.InlineKeyboardButton{
 		{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:view:%d:%d", mealID, page)},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func snackEditBeforeKeyboard(locale Locale, snackID int64, page int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	rows := scaleRows(func(n int) string {
+		return fmt.Sprintf("history:snack:set:before:%d:%d:%d", snackID, page, n)
+	})
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:snack:view:%d:%d", snackID, page)},
 	})
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
@@ -262,6 +343,20 @@ func mealDeleteConfirmKeyboard(locale Locale, mealID int64, page int) *models.In
 			},
 			{
 				{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:view:%d:%d", mealID, page)},
+			},
+		},
+	}
+}
+
+func snackDeleteConfirmKeyboard(locale Locale, snackID int64, page int) *models.InlineKeyboardMarkup {
+	msgs := messagesFor(locale)
+	return &models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{
+				{Text: msgs.btnConfirmDelete, CallbackData: fmt.Sprintf("history:snack:delconfirm:%d:%d", snackID, page)},
+			},
+			{
+				{Text: msgs.btnBack, CallbackData: fmt.Sprintf("history:snack:view:%d:%d", snackID, page)},
 			},
 		},
 	}
